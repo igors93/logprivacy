@@ -34,8 +34,10 @@ from logprivacy.internal.traversal import (
     MAX_DEPTH_PLACEHOLDER,
     TRUNCATED_PLACEHOLDER,
     UNAVAILABLE_PLACEHOLDER,
+    BoundedIteration,
     TraversalState,
     safe_mapping_key_text,
+    visiting,
 )
 from logprivacy.masking.strategy import PlaceholderMaskingStrategy
 from logprivacy.masking.value import mask_sensitive_value
@@ -227,31 +229,15 @@ class Cleaner:
         tpath: _TraversalPath | None = None,
     ) -> tuple[Finding, ...]:
         """Audit a mapping without looping forever or trusting arbitrary keys."""
-        value_id = id(value)
-        if value_id in state.active:
-            return ()
-
-        state.active.add(value_id)
-        findings: list[Finding] = []
-        try:
-            try:
-                iterator = iter(value.items())
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
+        with visiting(state.active, value) as entered:
+            if not entered:
                 return ()
 
-            while True:
-                try:
-                    key, item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    state.mark_limit(LIMIT_ITERATION_ERROR)
-                    break
-
-                if not state.consume_item():
-                    break
-
+            findings: list[Finding] = []
+            items: BoundedIteration[tuple[Any, Any]] = BoundedIteration(
+                value, items=True, consume=state.consume_item
+            )
+            for key, item in items:
                 key_text, trusted = safe_mapping_key_text(key)
                 decision: StructuredDecision | None = None
                 child_tpath: _TraversalPath | None = None
@@ -294,9 +280,9 @@ class Cleaner:
                             path=child_path,
                         )
                     )
+            if items.outcome == "failed":
+                state.mark_limit(LIMIT_ITERATION_ERROR)
             return tuple(findings)
-        finally:
-            state.active.discard(value_id)
 
     def _audit_sequence(
         self,
@@ -308,37 +294,16 @@ class Cleaner:
         tpath: _TraversalPath | None = None,
     ) -> tuple[Finding, ...]:
         """Audit a sequence with cycle, iteration, and item-budget protection."""
-        value_id = id(value)
-        if value_id in state.active:
-            return ()
-
-        state.active.add(value_id)
-        findings: list[Finding] = []
-        index = 0
-        try:
-            try:
-                iterator = iter(value)
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
+        with visiting(state.active, value) as entered:
+            if not entered:
                 return ()
 
-            while True:
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    state.mark_limit(LIMIT_ITERATION_ERROR)
-                    break
-
-                current_index = index
-                index += 1
-
-                if not state.consume_item():
-                    break
-                child_path = append_sequence_index(path, current_index)
+            findings: list[Finding] = []
+            items: BoundedIteration[Any] = BoundedIteration(value, consume=state.consume_item)
+            for index, item in enumerate(items):
+                child_path = append_sequence_index(path, index)
                 if self._structured.active:
-                    child_tpath = (*(tpath or ()), current_index)
+                    child_tpath = (*(tpath or ()), index)
                     decision = self._structured.decide(child_tpath, field_name=None, value=item)
                     findings.extend(
                         self._audit_structured_child(
@@ -359,9 +324,9 @@ class Cleaner:
                         path=child_path,
                     )
                 )
+            if items.outcome == "failed":
+                state.mark_limit(LIMIT_ITERATION_ERROR)
             return tuple(findings)
-        finally:
-            state.active.discard(value_id)
 
     def _audit_structured_child(
         self,

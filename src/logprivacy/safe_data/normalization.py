@@ -5,7 +5,7 @@ from __future__ import annotations
 import json as _json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date as Date
 from datetime import datetime as DateTime
@@ -45,8 +45,10 @@ from logprivacy.internal.traversal import (
     TRUNCATED_MAPPING_KEY,
     TRUNCATED_PLACEHOLDER,
     UNAVAILABLE_PLACEHOLDER,
+    BoundedIteration,
     TraversalState,
     safe_mapping_key_text,
+    visiting,
 )
 from logprivacy.path_rules.rules import PathRule, _TraversalPath
 from logprivacy.policy import CleanerPolicy
@@ -280,26 +282,18 @@ class _SafeDataNormalizer:
         converter = resolution.converter
         assert converter is not None
 
-        value_id = id(value)
-        if value_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return RECURSIVE_PLACEHOLDER
+        with visiting(state.active, value) as entered:
+            if not entered:
+                state.mark_limit(LIMIT_RECURSIVE)
+                return RECURSIVE_PLACEHOLDER
 
-        state.active.add(value_id)
-        try:
             try:
                 converted_value = converter(value)
             except Exception:
-                state.mark_limit(LIMIT_ADAPTER_ERROR)
-                counters.adapter_errors += 1
-                counters.unsupported += 1
-                return f"[UNSUPPORTED:{_safe_type_name(value)}]"
+                return self._adapter_failure(value, state=state, counters=counters)
 
             if converted_value is value:
-                state.mark_limit(LIMIT_ADAPTER_ERROR)
-                counters.adapter_errors += 1
-                counters.unsupported += 1
-                return f"[UNSUPPORTED:{_safe_type_name(value)}]"
+                return self._adapter_failure(value, state=state, counters=counters)
 
             return self._normalize(
                 converted_value,
@@ -308,8 +302,18 @@ class _SafeDataNormalizer:
                 counters=counters,
                 path=path,
             )
-        finally:
-            state.active.discard(value_id)
+
+    @staticmethod
+    def _adapter_failure(
+        value: object,
+        *,
+        state: TraversalState,
+        counters: _NormalizationCounters,
+    ) -> str:
+        state.mark_limit(LIMIT_ADAPTER_ERROR)
+        counters.adapter_errors += 1
+        counters.unsupported += 1
+        return f"[UNSUPPORTED:{_safe_type_name(value)}]"
 
     def _normalize_mapping(
         self,
@@ -320,34 +324,16 @@ class _SafeDataNormalizer:
         counters: _NormalizationCounters,
         parent_path: _TraversalPath = (),
     ) -> dict[str, JSONValue]:
-        mapping_id = id(mapping)
-        if mapping_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
+        with visiting(state.active, mapping) as entered:
+            if not entered:
+                state.mark_limit(LIMIT_RECURSIVE)
+                return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
 
-        state.active.add(mapping_id)
-        cleaned: dict[str, JSONValue] = {}
-        try:
-            try:
-                iterator = iter(mapping.items())
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
-                return {ERROR_MAPPING_KEY: UNAVAILABLE_PLACEHOLDER}
-
-            while True:
-                try:
-                    key, item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    state.mark_limit(LIMIT_ITERATION_ERROR)
-                    cleaned[ERROR_MAPPING_KEY] = UNAVAILABLE_PLACEHOLDER
-                    break
-
-                if not state.consume_item():
-                    cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
-                    break
-
+            cleaned: dict[str, JSONValue] = {}
+            items: BoundedIteration[tuple[Any, Any]] = BoundedIteration(
+                mapping, items=True, consume=state.consume_item
+            )
+            for key, item in items:
                 key_text, trusted_key = safe_mapping_key_text(key)
                 output_key = _unique_json_key(
                     self._clean_text(key_text, counters=counters), cleaned
@@ -361,21 +347,24 @@ class _SafeDataNormalizer:
                     cleaned[output_key] = self._mask_field_value(item, counters=counters)
                     continue
 
-                child_path: _TraversalPath = (*parent_path, key_text)
                 result = self._process_named_field(
                     key_text,
                     item,
                     depth=depth + 1,
                     state=state,
                     counters=counters,
-                    path=child_path,
+                    path=(*parent_path, key_text),
                     sensitive_key=self.policy.is_sensitive_key(key),
                 )
                 if not isinstance(result, _OmitSentinel):
                     cleaned[output_key] = result
+
+            if items.outcome == "failed":
+                state.mark_limit(LIMIT_ITERATION_ERROR)
+                cleaned[ERROR_MAPPING_KEY] = UNAVAILABLE_PLACEHOLDER
+            elif items.outcome == "budget":
+                cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
             return cleaned
-        finally:
-            state.active.discard(mapping_id)
 
     def _normalize_dataclass(
         self,
@@ -386,19 +375,16 @@ class _SafeDataNormalizer:
         counters: _NormalizationCounters,
         parent_path: _TraversalPath = (),
     ) -> dict[str, JSONValue]:
-        value_id = id(value)
-        if value_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
+        with visiting(state.active, value) as entered:
+            if not entered:
+                state.mark_limit(LIMIT_RECURSIVE)
+                return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
 
-        state.active.add(value_id)
-        cleaned: dict[str, JSONValue] = {}
-        try:
-            for field_info in fields(cast(Any, value)):
-                if not state.consume_item():
-                    cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
-                    break
-
+            cleaned: dict[str, JSONValue] = {}
+            field_infos: BoundedIteration[Any] = BoundedIteration(
+                _DataclassFields(value), consume=state.consume_item
+            )
+            for field_info in field_infos:
                 key_text = field_info.name
                 output_key = _unique_json_key(
                     self._clean_text(key_text, counters=counters), cleaned
@@ -410,21 +396,24 @@ class _SafeDataNormalizer:
                     cleaned[output_key] = UNAVAILABLE_PLACEHOLDER
                     continue
 
-                child_path: _TraversalPath = (*parent_path, key_text)
                 result = self._process_named_field(
                     key_text,
                     field_value,
                     depth=depth + 1,
                     state=state,
                     counters=counters,
-                    path=child_path,
+                    path=(*parent_path, key_text),
                     sensitive_key=self.policy.is_sensitive_key(key_text),
                 )
                 if not isinstance(result, _OmitSentinel):
                     cleaned[output_key] = result
+
+            if field_infos.outcome == "failed":
+                state.mark_limit(LIMIT_ITERATION_ERROR)
+                cleaned[ERROR_MAPPING_KEY] = UNAVAILABLE_PLACEHOLDER
+            elif field_infos.outcome == "budget":
+                cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
             return cleaned
-        finally:
-            state.active.discard(value_id)
 
     def _normalize_sequence(
         self,
@@ -435,49 +424,14 @@ class _SafeDataNormalizer:
         counters: _NormalizationCounters,
         parent_path: _TraversalPath = (),
     ) -> list[JSONValue]:
-        sequence_id = id(sequence)
-        if sequence_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return [RECURSIVE_PLACEHOLDER]
-
-        state.active.add(sequence_id)
-        cleaned: list[JSONValue] = []
-        try:
-            try:
-                iterator = iter(sequence)
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
-                return [UNAVAILABLE_PLACEHOLDER]
-
-            source_index = 0
-            while True:
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    state.mark_limit(LIMIT_ITERATION_ERROR)
-                    cleaned.append(UNAVAILABLE_PLACEHOLDER)
-                    break
-
-                if not state.consume_item():
-                    cleaned.append(TRUNCATED_PLACEHOLDER)
-                    break
-
-                child_path: _TraversalPath = (*parent_path, source_index)
-                source_index += 1
-                result = self._process_child(
-                    item,
-                    depth=depth + 1,
-                    state=state,
-                    counters=counters,
-                    path=child_path,
-                )
-                if not isinstance(result, _OmitSentinel):
-                    cleaned.append(result)
-            return cleaned
-        finally:
-            state.active.discard(sequence_id)
+        return self._normalize_items(
+            sequence,
+            depth=depth,
+            state=state,
+            counters=counters,
+            parent_path=parent_path,
+            sort=False,
+        )
 
     def _normalize_set(
         self,
@@ -488,49 +442,54 @@ class _SafeDataNormalizer:
         counters: _NormalizationCounters,
         parent_path: _TraversalPath = (),
     ) -> list[JSONValue]:
-        value_id = id(values)
-        if value_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return [RECURSIVE_PLACEHOLDER]
+        return self._normalize_items(
+            values,
+            depth=depth,
+            state=state,
+            counters=counters,
+            parent_path=parent_path,
+            sort=True,
+        )
 
-        state.active.add(value_id)
-        cleaned: list[JSONValue] = []
-        try:
-            try:
-                iterator = iter(values)
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
-                return [UNAVAILABLE_PLACEHOLDER]
+    def _normalize_items(
+        self,
+        values: Iterable[Any],
+        *,
+        depth: int,
+        state: TraversalState,
+        counters: _NormalizationCounters,
+        parent_path: _TraversalPath,
+        sort: bool,
+    ) -> list[JSONValue]:
+        """Normalize sequence or set items; ``sort`` gives sets a stable order.
 
-            source_index = 0
-            while True:
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    state.mark_limit(LIMIT_ITERATION_ERROR)
-                    cleaned.append(UNAVAILABLE_PLACEHOLDER)
-                    break
+        Source indices are assigned before any item is omitted, so exact path
+        rules such as ``items.1`` stay stable when ``items.0`` is removed.
+        """
+        with visiting(state.active, values) as entered:
+            if not entered:
+                state.mark_limit(LIMIT_RECURSIVE)
+                return [RECURSIVE_PLACEHOLDER]
 
-                if not state.consume_item():
-                    cleaned.append(TRUNCATED_PLACEHOLDER)
-                    break
-
-                child_path: _TraversalPath = (*parent_path, source_index)
-                source_index += 1
+            cleaned: list[JSONValue] = []
+            items: BoundedIteration[Any] = BoundedIteration(values, consume=state.consume_item)
+            for index, item in enumerate(items):
                 result = self._process_child(
                     item,
                     depth=depth + 1,
                     state=state,
                     counters=counters,
-                    path=child_path,
+                    path=(*parent_path, index),
                 )
                 if not isinstance(result, _OmitSentinel):
                     cleaned.append(result)
-            return sorted(cleaned, key=_json_sort_key)
-        finally:
-            state.active.discard(value_id)
+
+            if items.outcome == "failed":
+                state.mark_limit(LIMIT_ITERATION_ERROR)
+                cleaned.append(UNAVAILABLE_PLACEHOLDER)
+            elif items.outcome == "budget":
+                cleaned.append(TRUNCATED_PLACEHOLDER)
+            return sorted(cleaned, key=_json_sort_key) if sort else cleaned
 
     def _normalize_exception(
         self,
@@ -541,13 +500,11 @@ class _SafeDataNormalizer:
         counters: _NormalizationCounters,
         parent_path: _TraversalPath = (),
     ) -> dict[str, JSONValue]:
-        value_id = id(value)
-        if value_id in state.active:
-            state.mark_limit(LIMIT_RECURSIVE)
-            return {"type": _safe_type_name(value), "message": RECURSIVE_PLACEHOLDER}
+        with visiting(state.active, value) as entered:
+            if not entered:
+                state.mark_limit(LIMIT_RECURSIVE)
+                return {"type": _safe_type_name(value), "message": RECURSIVE_PLACEHOLDER}
 
-        state.active.add(value_id)
-        try:
             type_name = _safe_type_name(value)
             try:
                 message: object = str(value)
@@ -556,34 +513,19 @@ class _SafeDataNormalizer:
                 message = UNAVAILABLE_PLACEHOLDER
 
             result: dict[str, JSONValue] = {}
-
-            type_result = self._process_named_field(
-                "type",
-                type_name,
-                depth=depth + 1,
-                state=state,
-                counters=counters,
-                path=(*parent_path, "type"),
-                sensitive_key=self.policy.is_sensitive_key("type"),
-            )
-            if not isinstance(type_result, _OmitSentinel):
-                result["type"] = type_result
-
-            message_result = self._process_named_field(
-                "message",
-                message,
-                depth=depth + 1,
-                state=state,
-                counters=counters,
-                path=(*parent_path, "message"),
-                sensitive_key=self.policy.is_sensitive_key("message"),
-            )
-            if not isinstance(message_result, _OmitSentinel):
-                result["message"] = message_result
-
+            for field_name, field_value in (("type", type_name), ("message", message)):
+                processed = self._process_named_field(
+                    field_name,
+                    field_value,
+                    depth=depth + 1,
+                    state=state,
+                    counters=counters,
+                    path=(*parent_path, field_name),
+                    sensitive_key=self.policy.is_sensitive_key(field_name),
+                )
+                if not isinstance(processed, _OmitSentinel):
+                    result[field_name] = processed
             return result
-        finally:
-            state.active.discard(value_id)
 
     def _process_named_field(
         self,
@@ -710,6 +652,18 @@ class _SafeDataNormalizer:
 
 
 _is_definitely_scalar = is_definitely_scalar
+
+
+class _DataclassFields:
+    """Iterable over a dataclass instance's fields, resolved inside the guard."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(fields(cast(Any, self._value)))
 
 
 def _unique_json_key(candidate: str, existing: dict[str, JSONValue]) -> str:

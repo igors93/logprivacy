@@ -52,6 +52,26 @@ src/logprivacy/
 - `integrations/`: optional integration code.
 - `internal/`: private helpers that are not public API.
 
+## Shared traversal core
+
+Five traversals walk structured values: `clean()` (`structured/`), `audit()`
+(`cleaner/engine.py`), `to_safe_data()` (`safe_data/`), the logging value
+sanitizer (`internal/logging_values.py`) and the `safe_print()` renderer
+(`internal/rendering.py`). They produce different outputs, but the
+security-relevant mechanics are implemented once and shared:
+
+- `internal/traversal.py`: `visiting()` (cycle detection that always releases
+  the container), `BoundedIteration` (guarded `iter()`/`next()`, shared item
+  budget, early stop; callers read `outcome` to emit their fail-closed marker),
+  and `TraversalState` (budgets and limitations).
+- `internal/structured_policy.py`: the precedence of block rules, allowlist,
+  path rules, field rules and `sensitive_keys`, and the field actions.
+- `internal/sensitive_keys.py`: the sensitive-key vocabulary and matching used
+  by policies, `clean_url()` and `UrlRule`.
+
+A test fails if any module other than `internal/traversal.py` tracks cycles by
+hand, so a fix to these mechanics reaches every traversal.
+
 ## Package File Convention
 
 `__init__.py` files should stay thin. They exist to define the public import

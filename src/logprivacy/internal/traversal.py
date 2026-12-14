@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from logprivacy.internal.audit_location import safe_mapping_key_text as _safe_key_text
 
@@ -93,3 +94,108 @@ def safe_mapping_key_text(key: object) -> tuple[str, bool]:
         }
     )
     return _safe_key_text(key), trusted
+
+
+IterationOutcome = Literal["complete", "failed", "budget", "stopped"]
+
+
+class visiting:
+    """Track ``value`` as being traversed; ``__enter__`` returns ``False`` for a cycle.
+
+    Every traversal uses this single implementation of cycle detection, so a
+    container is always released from ``active`` when its traversal ends,
+    whether it returns normally or raises. A slotted class is used instead of
+    ``contextlib.contextmanager`` because it runs once per container.
+    """
+
+    __slots__ = ("_active", "_value_id", "_entered")
+
+    def __init__(self, active: set[int], value: object) -> None:
+        self._active = active
+        self._value_id = id(value)
+        self._entered = False
+
+    def __enter__(self) -> bool:
+        if self._value_id in self._active:
+            return False
+        self._active.add(self._value_id)
+        self._entered = True
+        return True
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self._entered:
+            self._active.discard(self._value_id)
+
+
+class BoundedIteration(Generic[_T]):
+    """Iterate untrusted containers defensively under a shared item budget.
+
+    ``source`` (or ``source.items()`` when ``items=True``) is iterated inside
+    the guard, so a failing ``items()`` or ``__iter__`` is handled like a
+    failing ``__next__``. Iteration ends when:
+
+    - the source is exhausted (``outcome == "complete"``);
+    - creating or advancing the iterator raises (``"failed"``);
+    - ``consume()`` returns ``False`` for the next item (``"budget"``);
+    - ``stop()`` returns ``True`` before the next item is requested
+      (``"stopped"``).
+
+    Exceptions raised by the loop body are not intercepted. Callers inspect
+    ``outcome`` after the loop to emit their own fail-closed marker.
+    """
+
+    __slots__ = ("_source", "_items", "_consume", "_stop", "outcome")
+
+    def __init__(
+        self,
+        source: Any,
+        consume: Callable[[], bool],
+        *,
+        items: bool = False,
+        stop: Callable[[], bool] | None = None,
+    ) -> None:
+        self._source = source
+        self._items = items
+        self._consume = consume
+        self._stop = stop
+        self.outcome: IterationOutcome = "complete"
+
+    def __iter__(self) -> Iterator[_T]:
+        self.outcome = "complete"
+        if self._stop is not None:
+            yield from self._iterate_with_stop(self._stop)
+            return
+        consume = self._consume
+        try:
+            for item in self._source.items() if self._items else self._source:
+                if not consume():
+                    self.outcome = "budget"
+                    return
+                yield item
+        except Exception:
+            self.outcome = "failed"
+
+    def _iterate_with_stop(self, stop: Callable[[], bool]) -> Iterator[_T]:
+        # ``stop`` is checked before each item is requested, so an exhausted
+        # output budget never pulls another value from an untrusted iterator.
+        consume = self._consume
+        try:
+            iterator: Iterator[_T] = iter(self._source.items() if self._items else self._source)
+        except Exception:
+            self.outcome = "failed"
+            return
+        while True:
+            if stop():
+                self.outcome = "stopped"
+                return
+            try:
+                item = next(iterator)
+            except StopIteration:
+                return
+            except Exception:
+                self.outcome = "failed"
+                return
+            if not consume():
+                self.outcome = "budget"
+                return
+            yield item

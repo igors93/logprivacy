@@ -14,6 +14,7 @@ from logprivacy.internal.structured_policy import (
     apply_field_action,
     is_container,
 )
+from logprivacy.internal.traversal import visiting
 from logprivacy.masking.value import mask_sensitive_value
 from logprivacy.path_rules.rules import _TraversalPath
 
@@ -193,95 +194,93 @@ class _SafeRenderer:
         budget: int,
         path: _TraversalPath = (),
     ) -> str:
-        cycle = self._enter(value, cycle_placeholder="{...}")
-        if cycle is not None:
-            return _fit_text(cycle, budget)
+        with visiting(self.active, value) as entered:
+            if not entered:
+                return _fit_text("{...}", budget)
 
-        try:
             try:
-                items, truncated = _take_limited(value.items(), self.max_items)
+                try:
+                    items, truncated = _take_limited(value.items(), self.max_items)
+                except Exception:
+                    return self._render_failure(value, nested=nested, budget=budget)
+
+                structured = self.cleaner._structured
+                pair_factories: list[tuple[str, Any, bool, StructuredDecision | None, str]] = []
+                for key, item in items:
+                    key_text, rendered_key = self._prepare_mapping_key(key, budget=budget)
+                    sensitive = self._is_sensitive_key_text(key_text)
+                    decision: StructuredDecision | None = None
+                    if structured.active and type(key) in _TRUSTED_KEY_TYPES:
+                        decision = structured.decide(
+                            (*path, key_text),
+                            field_name=key_text,
+                            value=item,
+                            sensitive_key=sensitive,
+                        )
+                        if _omitted(decision, item):
+                            continue
+                    pair_factories.append((rendered_key, item, sensitive, decision, key_text))
+
+                parts: list[str] = []
+                used = 2  # opening and closing braces
+
+                for rendered_key, item, sensitive, decision, key_text in pair_factories:
+                    separator_cost = 2 if parts else 0
+                    available = budget - used - separator_cost
+                    if available <= 0:
+                        truncated = True
+                        break
+
+                    key_budget = max(1, min(len(rendered_key), max(16, available // 3)))
+                    safe_key = _fit_text(rendered_key, key_budget)
+                    value_budget = max(0, available - len(safe_key) - 2)
+
+                    if decision is not None and decision.kind == "rule":
+                        replacement = self._rule_replacement(decision, item)
+                        rendered_item = _fit_text(repr(replacement), value_budget)
+                    elif decision is not None and decision.kind == "traverse":
+                        rendered_item = self.render(
+                            item,
+                            nested=True,
+                            depth=depth + 1,
+                            budget=value_budget,
+                            path=(*path, key_text),
+                        )
+                    elif sensitive:
+                        replacement = mask_sensitive_value(
+                            item,
+                            category="credential",
+                            rule_name="safe_render",
+                            reason="value belongs to a sensitive mapping key",
+                            policy=self.cleaner.policy,
+                        )
+                        rendered_item = _fit_text(repr(replacement), value_budget)
+                    else:
+                        rendered_item = self.render(
+                            item,
+                            nested=True,
+                            depth=depth + 1,
+                            budget=value_budget,
+                        )
+
+                    pair = f"{safe_key}: {rendered_item}"
+                    if parts:
+                        used += 2
+                    parts.append(pair)
+                    used += len(pair)
+
+                    if used >= budget:
+                        truncated = True
+                        break
+
+                if truncated:
+                    self._append_marker(parts, separator=", ", budget=max(0, budget - 2))
+
+                return _fit_text("{" + ", ".join(parts) + "}", budget)
+            except LogBlockedError:
+                raise
             except Exception:
                 return self._render_failure(value, nested=nested, budget=budget)
-
-            structured = self.cleaner._structured
-            pair_factories: list[tuple[str, Any, bool, StructuredDecision | None, str]] = []
-            for key, item in items:
-                key_text, rendered_key = self._prepare_mapping_key(key, budget=budget)
-                sensitive = self._is_sensitive_key_text(key_text)
-                decision: StructuredDecision | None = None
-                if structured.active and type(key) in _TRUSTED_KEY_TYPES:
-                    decision = structured.decide(
-                        (*path, key_text),
-                        field_name=key_text,
-                        value=item,
-                        sensitive_key=sensitive,
-                    )
-                    if _omitted(decision, item):
-                        continue
-                pair_factories.append((rendered_key, item, sensitive, decision, key_text))
-
-            parts: list[str] = []
-            used = 2  # opening and closing braces
-
-            for rendered_key, item, sensitive, decision, key_text in pair_factories:
-                separator_cost = 2 if parts else 0
-                available = budget - used - separator_cost
-                if available <= 0:
-                    truncated = True
-                    break
-
-                key_budget = max(1, min(len(rendered_key), max(16, available // 3)))
-                safe_key = _fit_text(rendered_key, key_budget)
-                value_budget = max(0, available - len(safe_key) - 2)
-
-                if decision is not None and decision.kind == "rule":
-                    replacement = self._rule_replacement(decision, item)
-                    rendered_item = _fit_text(repr(replacement), value_budget)
-                elif decision is not None and decision.kind == "traverse":
-                    rendered_item = self.render(
-                        item,
-                        nested=True,
-                        depth=depth + 1,
-                        budget=value_budget,
-                        path=(*path, key_text),
-                    )
-                elif sensitive:
-                    replacement = mask_sensitive_value(
-                        item,
-                        category="credential",
-                        rule_name="safe_render",
-                        reason="value belongs to a sensitive mapping key",
-                        policy=self.cleaner.policy,
-                    )
-                    rendered_item = _fit_text(repr(replacement), value_budget)
-                else:
-                    rendered_item = self.render(
-                        item,
-                        nested=True,
-                        depth=depth + 1,
-                        budget=value_budget,
-                    )
-
-                pair = f"{safe_key}: {rendered_item}"
-                if parts:
-                    used += 2
-                parts.append(pair)
-                used += len(pair)
-
-                if used >= budget:
-                    truncated = True
-                    break
-
-            if truncated:
-                self._append_marker(parts, separator=", ", budget=max(0, budget - 2))
-
-            return _fit_text("{" + ", ".join(parts) + "}", budget)
-        except LogBlockedError:
-            raise
-        except Exception:
-            return self._render_failure(value, nested=nested, budget=budget)
-        finally:
-            self.active.discard(id(value))
 
     def _render_tuple(
         self,
@@ -384,78 +383,76 @@ class _SafeRenderer:
         empty_representation: str | None = None,
         path: _TraversalPath = (),
     ) -> str:
-        cycle = self._enter(value, cycle_placeholder=cycle_placeholder)
-        if cycle is not None:
-            return _fit_text(cycle, budget)
+        with visiting(self.active, value) as entered:
+            if not entered:
+                return _fit_text(cycle_placeholder, budget)
 
-        try:
             try:
-                items, truncated = _take_limited(value, self.max_items)
-            except Exception:
-                return self._render_failure(value, nested=nested, budget=budget)
+                try:
+                    items, truncated = _take_limited(value, self.max_items)
+                except Exception:
+                    return self._render_failure(value, nested=nested, budget=budget)
 
-            if not items and not truncated and empty_representation is not None:
-                return _fit_text(empty_representation, budget)
+                if not items and not truncated and empty_representation is not None:
+                    return _fit_text(empty_representation, budget)
 
-            parts: list[str] = []
-            used = len(opening) + len(closing)
-            structured = self.cleaner._structured
+                parts: list[str] = []
+                used = len(opening) + len(closing)
+                structured = self.cleaner._structured
 
-            for index, item in enumerate(items):
-                separator_cost = 2 if parts else 0
-                available = budget - used - separator_cost
-                if available <= 0:
-                    truncated = True
-                    break
+                for index, item in enumerate(items):
+                    separator_cost = 2 if parts else 0
+                    available = budget - used - separator_cost
+                    if available <= 0:
+                        truncated = True
+                        break
 
-                child_path = (*path, index)
-                if structured.active:
-                    decision = structured.decide(child_path, field_name=None, value=item)
-                    if _omitted(decision, item):
-                        continue
-                    if decision.kind == "rule":
-                        rendered = _fit_text(
-                            repr(self._rule_replacement(decision, item)), available
-                        )
+                    child_path = (*path, index)
+                    if structured.active:
+                        decision = structured.decide(child_path, field_name=None, value=item)
+                        if _omitted(decision, item):
+                            continue
+                        if decision.kind == "rule":
+                            rendered = _fit_text(
+                                repr(self._rule_replacement(decision, item)), available
+                            )
+                        else:
+                            rendered = self.render(
+                                item,
+                                nested=True,
+                                depth=depth + 1,
+                                budget=available,
+                                path=child_path,
+                            )
                     else:
                         rendered = self.render(
                             item,
                             nested=True,
                             depth=depth + 1,
                             budget=available,
-                            path=child_path,
                         )
-                else:
-                    rendered = self.render(
-                        item,
-                        nested=True,
-                        depth=depth + 1,
-                        budget=available,
+                    if parts:
+                        used += 2
+                    parts.append(rendered)
+                    used += len(rendered)
+
+                    if used >= budget:
+                        truncated = True
+                        break
+
+                if truncated:
+                    self._append_marker(
+                        parts,
+                        separator=", ",
+                        budget=max(0, budget - len(opening) - len(closing)),
                     )
-                if parts:
-                    used += 2
-                parts.append(rendered)
-                used += len(rendered)
 
-                if used >= budget:
-                    truncated = True
-                    break
-
-            if truncated:
-                self._append_marker(
-                    parts,
-                    separator=", ",
-                    budget=max(0, budget - len(opening) - len(closing)),
-                )
-
-            suffix = single_item_suffix if len(parts) == 1 and not truncated else ""
-            return _fit_text(opening + ", ".join(parts) + suffix + closing, budget)
-        except LogBlockedError:
-            raise
-        except Exception:
-            return self._render_failure(value, nested=nested, budget=budget)
-        finally:
-            self.active.discard(id(value))
+                suffix = single_item_suffix if len(parts) == 1 and not truncated else ""
+                return _fit_text(opening + ", ".join(parts) + suffix + closing, budget)
+            except LogBlockedError:
+                raise
+            except Exception:
+                return self._render_failure(value, nested=nested, budget=budget)
 
     def _prepare_mapping_key(self, key: object, *, budget: int) -> tuple[str, str]:
         """Stringify a mapping key once and reuse it for rendering and classification."""
@@ -511,13 +508,6 @@ class _SafeRenderer:
     def _render_failure(self, value: object, *, nested: bool, budget: int) -> str:
         placeholder = _UNRENDERABLE_TEMPLATE.format(type_name=type(value).__name__)
         return self._render_text(placeholder, nested=nested, budget=budget)
-
-    def _enter(self, value: object, *, cycle_placeholder: str) -> str | None:
-        value_id = id(value)
-        if value_id in self.active:
-            return cycle_placeholder
-        self.active.add(value_id)
-        return None
 
     @staticmethod
     def _append_marker(parts: list[str], *, separator: str, budget: int) -> None:

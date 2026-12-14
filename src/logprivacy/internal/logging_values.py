@@ -25,8 +25,10 @@ from logprivacy.internal.traversal import (
     TRUNCATED_MAPPING_KEY,
     TRUNCATED_PLACEHOLDER,
     UNAVAILABLE_PLACEHOLDER,
+    BoundedIteration,
     TraversalState,
     safe_mapping_key_text,
+    visiting,
 )
 from logprivacy.masking.value import mask_sensitive_value
 from logprivacy.path_rules.rules import _TraversalPath
@@ -144,41 +146,18 @@ class LoggingValueSanitizer:
         preserve_mapping_keys: bool,
         path: _TraversalPath = (),
     ) -> dict[Any, Any]:
-        value_id = id(value)
-        if value_id in self.state.active:
-            return {ERROR_MAPPING_KEY: self._marker(RECURSIVE_PLACEHOLDER)}
+        with visiting(self.state.active, value) as entered:
+            if not entered:
+                return {ERROR_MAPPING_KEY: self._marker(RECURSIVE_PLACEHOLDER)}
 
-        self.state.active.add(value_id)
-        cleaned: dict[Any, Any] = {}
-        try:
-            try:
-                iterator = iter(value.items())
-            except Exception:
-                return {ERROR_MAPPING_KEY: self._marker(UNAVAILABLE_PLACEHOLDER)}
-
-            while True:
-                if self.remaining_chars < _MIN_CONTAINER_BUDGET:
-                    cleaned[self._unique_key(TRUNCATED_MAPPING_KEY, cleaned)] = self._marker(
-                        TRUNCATED_PLACEHOLDER
-                    )
-                    break
-
-                try:
-                    key, item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    cleaned[self._unique_key(ERROR_MAPPING_KEY, cleaned)] = self._marker(
-                        UNAVAILABLE_PLACEHOLDER
-                    )
-                    break
-
-                if not self.state.consume_item():
-                    cleaned[self._unique_key(TRUNCATED_MAPPING_KEY, cleaned)] = self._marker(
-                        TRUNCATED_PLACEHOLDER
-                    )
-                    break
-
+            cleaned: dict[Any, Any] = {}
+            items: BoundedIteration[tuple[Any, Any]] = BoundedIteration(
+                value,
+                items=True,
+                consume=self.state.consume_item,
+                stop=self._container_budget_exhausted,
+            )
+            for key, item in items:
                 key_text, trusted_key = safe_mapping_key_text(key)
                 decision: StructuredDecision | None = None
                 if trusted_key and self.cleaner._structured.active:
@@ -218,9 +197,15 @@ class LoggingValueSanitizer:
                         item, depth=depth + 1, path=(*path, key_text)
                     )
 
+            if items.outcome == "failed":
+                cleaned[self._unique_key(ERROR_MAPPING_KEY, cleaned)] = self._marker(
+                    UNAVAILABLE_PLACEHOLDER
+                )
+            elif items.outcome in ("budget", "stopped"):
+                cleaned[self._unique_key(TRUNCATED_MAPPING_KEY, cleaned)] = self._marker(
+                    TRUNCATED_PLACEHOLDER
+                )
             return cleaned
-        finally:
-            self.state.active.discard(value_id)
 
     def _sanitize_sequence(
         self,
@@ -230,41 +215,21 @@ class LoggingValueSanitizer:
         path: _TraversalPath = (),
         index_paths: bool = True,
     ) -> Any:
-        value_id = id(value)
-        if value_id in self.state.active:
-            marker = self._marker(RECURSIVE_PLACEHOLDER)
-            return (marker,) if isinstance(value, tuple) else [marker]
+        as_tuple = isinstance(value, tuple)
+        with visiting(self.state.active, value) as entered:
+            if not entered:
+                marker = self._marker(RECURSIVE_PLACEHOLDER)
+                return (marker,) if as_tuple else [marker]
 
-        self.state.active.add(value_id)
-        cleaned: list[Any] = []
-        try:
-            try:
-                iterator = iter(value)
-            except Exception:
-                cleaned.append(self._marker(UNAVAILABLE_PLACEHOLDER))
-                return tuple(cleaned) if isinstance(value, tuple) else cleaned
-
-            index = 0
-            while True:
-                if self.remaining_chars < _MIN_CONTAINER_BUDGET:
-                    cleaned.append(self._marker(TRUNCATED_PLACEHOLDER))
-                    break
-
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    break
-                except Exception:
-                    cleaned.append(self._marker(UNAVAILABLE_PLACEHOLDER))
-                    break
-
-                if not self.state.consume_item():
-                    cleaned.append(self._marker(TRUNCATED_PLACEHOLDER))
-                    break
-
+            cleaned: list[Any] = []
+            items: BoundedIteration[Any] = BoundedIteration(
+                value,
+                consume=self.state.consume_item,
+                stop=self._container_budget_exhausted,
+            )
+            for index, item in enumerate(items):
                 self._charge(2)
                 child_path = (*path, index) if index_paths else path
-                index += 1
                 if index_paths and self.cleaner._structured.active:
                     decision = self.cleaner._structured.decide(
                         child_path, field_name=None, value=item
@@ -280,9 +245,14 @@ class LoggingValueSanitizer:
                     continue
                 cleaned.append(self.sanitize(item, depth=depth + 1, path=child_path))
 
-            return tuple(cleaned) if isinstance(value, tuple) else cleaned
-        finally:
-            self.state.active.discard(value_id)
+            if items.outcome == "failed":
+                cleaned.append(self._marker(UNAVAILABLE_PLACEHOLDER))
+            elif items.outcome in ("budget", "stopped"):
+                cleaned.append(self._marker(TRUNCATED_PLACEHOLDER))
+            return tuple(cleaned) if as_tuple else cleaned
+
+    def _container_budget_exhausted(self) -> bool:
+        return self.remaining_chars < _MIN_CONTAINER_BUDGET
 
     def _sanitize_structured_child(
         self,

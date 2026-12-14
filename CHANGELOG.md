@@ -15,6 +15,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Internal: the five structured traversals (`clean`, `audit`, `to_safe_data`,
+  logging values, `safe_print`) share one implementation of cycle detection
+  (`visiting`) and guarded iteration (`BoundedIteration`), in addition to the
+  shared structured-policy resolver, so fixes to these mechanics apply to all
+  of them. `to_safe_data()` sequences and sets share one code path.
 - URLs inside text keep their context: `clean()` now redacts only the
   sensitive components of a URL (user information and sensitive query or
   fragment parameter values, like `clean_url()`) instead of replacing the whole

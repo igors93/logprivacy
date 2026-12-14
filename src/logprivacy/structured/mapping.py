@@ -13,8 +13,10 @@ from logprivacy.internal.traversal import (
     TRUNCATED_MAPPING_KEY,
     TRUNCATED_PLACEHOLDER,
     UNAVAILABLE_PLACEHOLDER,
+    BoundedIteration,
     TraversalState,
     safe_mapping_key_text,
+    visiting,
 )
 from logprivacy.masking.value import mask_sensitive_value
 
@@ -35,33 +37,15 @@ def clean_mapping(
     ``path`` is the structured traversal path of ``mapping``; it is only used
     when the policy configures field rules, path rules, or an allowlist.
     """
-    mapping_id = id(mapping)
-    if mapping_id in state.active:
-        return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
+    with visiting(state.active, mapping) as entered:
+        if not entered:
+            return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
 
-    state.active.add(mapping_id)
-    cleaned: dict[Any, Any] = {}
-    try:
-        try:
-            iterator = iter(mapping.items())
-        except Exception:
-            state.mark_limit(LIMIT_ITERATION_ERROR)
-            return {ERROR_MAPPING_KEY: UNAVAILABLE_PLACEHOLDER}
-
-        while True:
-            try:
-                key, value = next(iterator)
-            except StopIteration:
-                break
-            except Exception:
-                state.mark_limit(LIMIT_ITERATION_ERROR)
-                cleaned[ERROR_MAPPING_KEY] = UNAVAILABLE_PLACEHOLDER
-                break
-
-            if not state.consume_item():
-                cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
-                break
-
+        cleaned: dict[Any, Any] = {}
+        items: BoundedIteration[tuple[Any, Any]] = BoundedIteration(
+            mapping, items=True, consume=state.consume_item
+        )
+        for key, value in items:
             key_text, trusted_key = safe_mapping_key_text(key)
             structured_result: Any = None
             if trusted_key and cleaner._structured.active:
@@ -109,9 +93,12 @@ def clean_mapping(
                     depth=depth + 1,
                     state=state,
                 )
+        if items.outcome == "failed":
+            state.mark_limit(LIMIT_ITERATION_ERROR)
+            cleaned[ERROR_MAPPING_KEY] = UNAVAILABLE_PLACEHOLDER
+        elif items.outcome == "budget":
+            cleaned[TRUNCATED_MAPPING_KEY] = TRUNCATED_PLACEHOLDER
         return cleaned
-    finally:
-        state.active.discard(mapping_id)
 
 
 def _unique_output_key(candidate: Any, cleaned: dict[Any, Any]) -> Any:
