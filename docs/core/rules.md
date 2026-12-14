@@ -31,3 +31,12 @@ Strict mode adds IP addresses and phone-like values.
 - **secret**: provider tokens (Stripe, OpenAI-style `sk-`, GitHub, GitLab,
   Slack, AWS access key IDs, Google API keys, npm, PyPI, SendGrid, Hugging Face)
   and PEM private key blocks.
+- **phone** (strict): formatted numbers — a leading `+`, an area code in
+  parentheses, or separators between groups (`+55 11 98765-4321`,
+  `(11) 98765-4321`, `555-123-4567`). Unformatted digit runs are recognized
+  only next to a phone-like key (`phone=11987654321`, `celular: ...`,
+  `userPhone ...`), so order IDs, counters and millisecond timestamps are not
+  masked.
+- **ip_address** (strict): IPv4 addresses that are not part of a longer dotted
+  sequence (`1.2.3.4.5`) and are not introduced as a version (`version 1.2.3.4`,
+  `v1.2.3.4`, `release: 1.2.3.4`).

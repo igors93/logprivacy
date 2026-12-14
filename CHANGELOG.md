@@ -19,6 +19,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Strict-policy false positives: `PhoneRule` requires phone formatting (or a
+  phone-like key for unformatted digits), so order IDs and millisecond
+  timestamps are no longer masked as `[PHONE]`; `IPAddressRule` ignores dotted
+  version strings (`version 1.2.3.4`, `1.2.3.4.5`).
 - Partial masking no longer over-exposes values: it reveals at most a quarter
   of a value (nothing below 12 characters) instead of a fixed 4+4 characters
   (half of a 16-character token), uses a fixed-width fill so the output no
