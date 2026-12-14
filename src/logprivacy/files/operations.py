@@ -33,49 +33,57 @@ def scan_file(
 ) -> AuditReport:
     """Return an audit report for a text file."""
     cleaner = Cleaner(policy=policy or CleanerPolicy.default())
-    findings: list[Finding] = []
-    limitations: list[str] = []
     file_path = Path(path)
-    safe_name = cleaner._sanitize_location_text(file_path.name)
     with file_path.open(
         "r",
         encoding=encoding,
         errors="replace",
         newline="",
     ) as stream:
-        for line_number, line, line_error in _iter_bounded_text_lines(stream):
-            if line_error is not None:
-                if line_error not in limitations:
-                    limitations.append(line_error)
-                continue
+        return scan_text_stream(stream, cleaner=cleaner, source_name=file_path.name)
 
-            assert line is not None
-            report = cleaner.audit(line)
-            for limitation in report.limitations:
-                if limitation not in limitations:
-                    limitations.append(limitation)
 
-            remaining = cleaner.policy.max_findings - len(findings)
-            if remaining <= 0:
-                if LIMIT_MAX_FINDINGS not in limitations:
-                    limitations.append(LIMIT_MAX_FINDINGS)
-                break
+def scan_text_stream(stream: IO[str], *, cleaner: Cleaner, source_name: str) -> AuditReport:
+    """Audit a text stream line by line with bounded memory.
 
-            line_findings = report.findings[:remaining]
-            findings.extend(
-                f.with_location(
-                    format_file_location(
-                        safe_name,
-                        line=line_number,
-                        column=f.start + 1,
-                    )
+    ``source_name`` is sanitized before it is used in finding locations.
+    """
+    findings: list[Finding] = []
+    limitations: list[str] = []
+    safe_name = cleaner._sanitize_location_text(source_name)
+    for line_number, line, line_error in iter_bounded_text_lines(stream):
+        if line_error is not None:
+            if line_error not in limitations:
+                limitations.append(line_error)
+            continue
+
+        assert line is not None
+        report = cleaner.audit(line)
+        for limitation in report.limitations:
+            if limitation not in limitations:
+                limitations.append(limitation)
+
+        remaining = cleaner.policy.max_findings - len(findings)
+        if remaining <= 0:
+            if LIMIT_MAX_FINDINGS not in limitations:
+                limitations.append(LIMIT_MAX_FINDINGS)
+            break
+
+        line_findings = report.findings[:remaining]
+        findings.extend(
+            f.with_location(
+                format_file_location(
+                    safe_name,
+                    line=line_number,
+                    column=f.start + 1,
                 )
-                for f in line_findings
             )
-            if len(report.findings) > remaining or len(findings) >= cleaner.policy.max_findings:
-                if LIMIT_MAX_FINDINGS not in limitations:
-                    limitations.append(LIMIT_MAX_FINDINGS)
-                break
+            for f in line_findings
+        )
+        if len(report.findings) > remaining or len(findings) >= cleaner.policy.max_findings:
+            if LIMIT_MAX_FINDINGS not in limitations:
+                limitations.append(LIMIT_MAX_FINDINGS)
+            break
 
     return AuditReport(
         tuple(findings),
@@ -218,7 +226,7 @@ def _write_cleaned_file(
             newline="",
         ) as source,
     ):
-        for _, line, line_error in _iter_bounded_text_lines(source):
+        for _, line, line_error in iter_bounded_text_lines(source):
             if line_error is not None:
                 raise InputLimitExceededError(
                     limit=line_error,
@@ -237,7 +245,7 @@ def _write_cleaned_file(
         os.chmod(temporary_path, target_mode)
 
 
-def _iter_bounded_text_lines(
+def iter_bounded_text_lines(
     stream: IO[str],
 ) -> Iterator[tuple[int, str | None, str | None]]:
     """Yield physical lines without allowing one line to allocate unbounded memory."""
@@ -255,6 +263,10 @@ def _iter_bounded_text_lines(
             continue
 
         yield line_number, line, None
+
+
+_iter_bounded_text_lines = iter_bounded_text_lines
+MAX_PHYSICAL_LINE_CHARS = _MAX_PHYSICAL_LINE_CHARS
 
 
 def _discard_text_line_remainder(stream: IO[str]) -> None:

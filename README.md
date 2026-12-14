@@ -574,16 +574,35 @@ clean_file("app.log")
 ## CLI
 
 ```bash
-# Scan a log file — prints a summary of findings
+# Scan a log file — prints a summary of findings (exit code 1 when unsafe)
 python -m logprivacy scan app.log
+python -m logprivacy scan app.log --format json
 
-# Clean a log file — outputs sanitized copy
+# Clean a log file — atomic sanitized copy
 python -m logprivacy clean app.log --output app.clean.log
 
-# Clean a single string inline
+# Use it as a pipe filter: '-' reads stdin, output defaults to stdout
+tail -f app.log | python -m logprivacy clean -
+
+# Clean a single string inline ('-' reads stdin)
 python -m logprivacy text "email=john@example.com password=s3cr3t"
 # email=[EMAIL] password=[SECRET]
+
+# JSON Lines
+python -m logprivacy jsonl scan events.jsonl
+python -m logprivacy jsonl clean events.jsonl --output events.clean.jsonl
+
+# Built-in policy or a JSON policy file (CleanerPolicy.from_json schema)
+python -m logprivacy scan app.log --policy strict
+python -m logprivacy scan app.log --policy-file policy.json
+
+python -m logprivacy --version
 ```
+
+Exit codes: `0` success, `1` sensitive data found (scan), `2` usage, policy-file
+or input error, `3` refused by the policy (blocked category or input limit).
+Errors are one `stderr` line without source content. When streaming, refused
+lines are replaced with a marker and the command exits with `3` at the end.
 
 ---
 

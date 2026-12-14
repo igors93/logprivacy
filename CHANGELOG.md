@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- CLI: `--version`, `--policy-file` (JSON policy), `scan --format json`,
+  stdin/stdout streaming with `-` (`clean -` works as a pipe filter),
+  `jsonl scan` and `jsonl clean` subcommands, and documented exit codes
+  (`0` ok, `1` unsafe, `2` usage/input error, `3` refused by policy). Errors are
+  reported on one `stderr` line instead of a traceback. `clean --output` is now
+  optional (defaults to stdout) and its status message goes to `stderr`.
+
 ### Changed
 
 - URLs inside text keep their context: `clean()` now redacts only the
