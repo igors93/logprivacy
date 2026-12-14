@@ -11,7 +11,17 @@ All notable changes to this project will be documented in this file.
   formatting code blocks in documentation and failed `--check`), and
   Dependabot proposes weekly bumps for dev tools and GitHub Actions.
 
+### Performance
+
+- `CustomRegexRule` reuses the persistent regex worker already used by
+  `FieldRule.regex` instead of starting a Python process on every call. On
+  Windows and in non-main threads a call drops from ~170 ms to ~0.3 ms.
+
 ### Fixed
+
+- Frozen applications no longer launch a copy of themselves as the regex
+  worker; calls that need it raise
+  `InputLimitExceededError(limit="regex_worker_unavailable")`.
 
 - `LogPrivacyFormatter` accepts the `logging.Formatter` arguments (`fmt`,
   `datefmt`, `style`, `validate`, `defaults`) with a keyword-only `cleaner`,

@@ -1,4 +1,16 @@
-"""Cross-platform time-bounded execution for standard-library regex searches."""
+"""Cross-platform time-bounded execution for standard-library regex searches.
+
+Two strategies bound execution time:
+
+- on POSIX, in the main thread, with no other ``SIGALRM`` user, a private
+  real-time alarm interrupts the regex engine in-process;
+- everywhere else (Windows, worker threads of web servers, applications that
+  own ``SIGALRM``) one persistent isolated Python worker runs the regex and is
+  killed and replaced when a deadline expires.
+
+The worker is shared by field-rule regexes and ``CustomRegexRule``; it is
+started once per process instead of once per call.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +28,7 @@ import threading
 from collections.abc import Callable
 from re import Pattern
 from types import FrameType
-from typing import IO, Any, cast
+from typing import IO, Any, TypeVar, cast
 
 from logprivacy.exceptions import InputLimitExceededError
 
@@ -24,7 +36,11 @@ DEFAULT_REGEX_TIMEOUT_SECONDS = 0.25
 _WORKER_STARTUP_SECONDS = 10.0
 _LIMIT_REGEX_EXECUTION_MS = "regex_execution_ms"
 _LIMIT_REGEX_WORKER_STARTUP_MS = "regex_worker_startup_ms"
+_LIMIT_REGEX_WORKER_UNAVAILABLE = "regex_worker_unavailable"
+_LIMIT_MAX_MATCHES = "max_matches"
 _FRAME_HEADER_SIZE = 4
+
+RegexMatchSpan = tuple[int, int, str]
 
 _GetSignal = Callable[[int], Any]
 _SetSignal = Callable[[int, Any], Any]
@@ -71,8 +87,20 @@ while True:
     try:
         size = struct.unpack("!I", header)[0]
         payload = read_exact(stdin, size)
-        pattern, flags, text = pickle.loads(payload)
-        response = ("ok", re.compile(pattern, flags).search(text) is not None)
+        operation, pattern, flags, text, max_matches = pickle.loads(payload)
+        compiled = re.compile(pattern, flags)
+        if operation == "search":
+            response = ("ok", compiled.search(text) is not None)
+        else:
+            matches = []
+            response = None
+            for match in compiled.finditer(text):
+                if max_matches is not None and len(matches) >= max_matches:
+                    response = ("max_matches", None)
+                    break
+                matches.append((match.start(), match.end(), match.group(0)))
+            if response is None:
+                response = ("ok", matches)
     except Exception:
         response = ("error", None)
     encoded = pickle.dumps(response, protocol=pickle.HIGHEST_PROTOCOL)
@@ -133,10 +161,35 @@ class _PersistentRegexWorker:
 
     def search(self, pattern: Pattern[str], text: str, *, timeout_seconds: float) -> bool:
         """Run one search while serializing access to the shared worker."""
-        payload = pickle.dumps(
-            (pattern.pattern, pattern.flags & ~re.DEBUG, text),
-            protocol=pickle.HIGHEST_PROTOCOL,
+        status, result = self._request(
+            ("search", pattern.pattern, pattern.flags & ~re.DEBUG, text, None),
+            timeout_seconds=timeout_seconds,
         )
+        if status != "ok" or type(result) is not bool:
+            raise RuntimeError("regex worker failed")
+        return result
+
+    def finditer(
+        self,
+        pattern: Pattern[str],
+        text: str,
+        *,
+        max_matches: int | None,
+        timeout_seconds: float,
+    ) -> list[RegexMatchSpan]:
+        """Return match spans, or raise when ``max_matches`` would be exceeded."""
+        status, result = self._request(
+            ("finditer", pattern.pattern, pattern.flags & ~re.DEBUG, text, max_matches),
+            timeout_seconds=timeout_seconds,
+        )
+        if status == "max_matches" and max_matches is not None:
+            raise InputLimitExceededError(limit=_LIMIT_MAX_MATCHES, maximum=max_matches)
+        if status != "ok" or not isinstance(result, list):
+            raise RuntimeError("regex worker failed")
+        return [_validated_span(item) for item in result]
+
+    def _request(self, request: tuple[object, ...], *, timeout_seconds: float) -> tuple[Any, Any]:
+        payload = pickle.dumps(request, protocol=pickle.HIGHEST_PROTOCOL)
         frame = struct.pack("!I", len(payload)) + payload
 
         with self._request_lock:
@@ -160,9 +213,7 @@ class _PersistentRegexWorker:
                 status, result = pickle.loads(encoded)
             except Exception as exc:
                 raise RuntimeError("regex worker returned an invalid result") from exc
-            if status != "ok" or type(result) is not bool:
-                raise RuntimeError("regex worker failed")
-            return result
+            return status, result
 
     def close(self) -> None:
         """Stop the worker and release its pipes without waiting indefinitely."""
@@ -223,6 +274,40 @@ def regex_search_with_timeout(
     return _search_in_worker(pattern, text, timeout_seconds=timeout_seconds)
 
 
+def regex_finditer_with_timeout(
+    pattern: Pattern[str],
+    text: str,
+    *,
+    max_matches: int | None,
+    timeout_seconds: float = DEFAULT_REGEX_TIMEOUT_SECONDS,
+    use_signal: bool | None = None,
+) -> list[RegexMatchSpan]:
+    """Return ``(start, end, text)`` spans of all matches within a deadline.
+
+    Raises ``InputLimitExceededError`` with limit ``max_matches`` before more
+    than ``max_matches`` spans are materialized, and with limit
+    ``regex_execution_ms`` when the deadline expires. ``use_signal`` overrides
+    the automatic choice of strategy (used by callers that patch it in tests).
+    """
+    if use_signal is None:
+        use_signal = _signal_timeout_available()
+    if use_signal:
+        return _finditer_with_signal(
+            pattern,
+            text,
+            max_matches=max_matches,
+            timeout_seconds=timeout_seconds,
+        )
+    return _with_worker(
+        lambda worker: worker.finditer(
+            pattern,
+            text,
+            max_matches=max_matches,
+            timeout_seconds=timeout_seconds,
+        )
+    )
+
+
 def _search_with_signal(
     pattern: Pattern[str],
     text: str,
@@ -251,21 +336,100 @@ def _search_with_signal(
         _SET_SIGNAL(sigalrm, previous_handler)
 
 
+def _finditer_with_signal(
+    pattern: Pattern[str],
+    text: str,
+    *,
+    max_matches: int | None,
+    timeout_seconds: float,
+) -> list[RegexMatchSpan]:
+    sigalrm = _SIGALRM
+    itimer_real = _ITIMER_REAL
+    setitimer = _SETITIMER
+    if sigalrm is None or itimer_real is None or setitimer is None:
+        return _with_worker(
+            lambda worker: worker.finditer(
+                pattern,
+                text,
+                max_matches=max_matches,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    def raise_timeout(signum: int, frame: FrameType | None) -> None:
+        del signum, frame
+        raise _RegexExecutionTimeout
+
+    previous_handler = _GETSIGNAL(sigalrm)
+    _SET_SIGNAL(sigalrm, raise_timeout)
+    setitimer(itimer_real, timeout_seconds, 0.0)
+    try:
+        spans: list[RegexMatchSpan] = []
+        for match in pattern.finditer(text):
+            if max_matches is not None and len(spans) >= max_matches:
+                raise InputLimitExceededError(limit=_LIMIT_MAX_MATCHES, maximum=max_matches)
+            spans.append((match.start(), match.end(), match.group(0)))
+        return spans
+    except _RegexExecutionTimeout:
+        raise _execution_limit_error(timeout_seconds) from None
+    finally:
+        setitimer(itimer_real, 0.0, 0.0)
+        _SET_SIGNAL(sigalrm, previous_handler)
+
+
 def _search_in_worker(
     pattern: Pattern[str],
     text: str,
     *,
     timeout_seconds: float,
 ) -> bool:
+    return _with_worker(
+        lambda worker: worker.search(pattern, text, timeout_seconds=timeout_seconds)
+    )
+
+
+_R = TypeVar("_R")
+
+
+def _with_worker(operation: Callable[[_PersistentRegexWorker], _R]) -> _R:
+    """Run ``operation`` on the shared worker, replacing it once if it died."""
+    if not worker_supported():
+        raise InputLimitExceededError(limit=_LIMIT_REGEX_WORKER_UNAVAILABLE, maximum=0)
     for attempt in range(2):
         worker = _get_worker()
         try:
-            return worker.search(pattern, text, timeout_seconds=timeout_seconds)
+            return operation(worker)
         except _RegexWorkerUnavailable:
             _discard_worker(worker)
             if attempt == 1:
                 raise RuntimeError("regex worker failed") from None
     raise AssertionError("unreachable")
+
+
+def worker_supported() -> bool:
+    """Return whether ``sys.executable`` can safely start the isolated worker.
+
+    Frozen applications (PyInstaller, cx_Freeze, py2exe, Nuitka) set
+    ``sys.executable`` to the application itself; launching it would start a
+    second copy of the application instead of a Python interpreter.
+    """
+    if not sys.executable:
+        return False
+    if getattr(sys, "frozen", False):
+        return False
+    return "__compiled__" not in globals()
+
+
+def _validated_span(item: object) -> RegexMatchSpan:
+    if (
+        isinstance(item, tuple)
+        and len(item) == 3
+        and type(item[0]) is int
+        and type(item[1]) is int
+        and type(item[2]) is str
+    ):
+        return item[0], item[1], item[2]
+    raise RuntimeError("regex worker returned an invalid result")
 
 
 def _get_worker() -> _PersistentRegexWorker:
