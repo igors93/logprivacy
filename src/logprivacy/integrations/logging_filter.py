@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import traceback
+import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import NoReturn
@@ -253,6 +255,66 @@ def _sanitize_extra_attributes(record: logging.LogRecord, sanitizer: LoggingValu
         record.__dict__[key] = sanitizer.sanitize_field(key, record.__dict__[key])
 
 
+class _SanitizedSnapshot:
+    """The record state a cleaner produced, held by strong references.
+
+    ``get_safe_logger()`` installs the same cleaner on the logger and on every
+    handler in its namespace, so a record from that logger is offered to the
+    cleaner twice. The second pass is skipped only when the same cleaner
+    produced the record's current message, arguments, exception, stack, and
+    every extra attribute: if any other filter changed or added a value in
+    between, the record is cleaned again.
+
+    Holding the values themselves (not their ``id()``) keeps them alive, so an
+    unrelated object can never be mistaken for a sanitized one.
+    """
+
+    __slots__ = ("cleaner", "values")
+
+    def __init__(self, cleaner: Cleaner, values: tuple[object, ...]) -> None:
+        self.cleaner = cleaner
+        self.values = values
+
+
+_SANITIZED: weakref.WeakKeyDictionary[logging.LogRecord, _SanitizedSnapshot] = (
+    weakref.WeakKeyDictionary()
+)
+_SANITIZED_LOCK = threading.Lock()
+
+
+def _record_state(record: logging.LogRecord) -> tuple[object, ...]:
+    state: list[object] = [
+        record.msg,
+        record.args,
+        record.exc_info,
+        record.exc_text,
+        record.stack_info,
+    ]
+    for key, value in record.__dict__.items():
+        if key not in _STANDARD_RECORD_ATTRIBUTES:
+            state.append(key)
+            state.append(value)
+    return tuple(state)
+
+
+def _already_sanitized(record: logging.LogRecord, cleaner: Cleaner) -> bool:
+    with _SANITIZED_LOCK:
+        snapshot = _SANITIZED.get(record)
+    if snapshot is None or snapshot.cleaner is not cleaner:
+        return False
+    current = _record_state(record)
+    previous = snapshot.values
+    return len(current) == len(previous) and all(
+        now is before for now, before in zip(current, previous, strict=True)
+    )
+
+
+def _remember_sanitized(record: logging.LogRecord, cleaner: Cleaner) -> None:
+    snapshot = _SanitizedSnapshot(cleaner, _record_state(record))
+    with _SANITIZED_LOCK:
+        _SANITIZED[record] = snapshot
+
+
 def _matches_logger_namespace(record_name: str, logger_prefix: str | None) -> bool:
     """Return whether a record belongs to a configured logger namespace."""
     if logger_prefix is None:
@@ -279,6 +341,8 @@ class LogPrivacyFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         """Clean the complete record and allow it to be emitted."""
         if not _matches_logger_namespace(record.name, self.logger_prefix):
+            return True
+        if _already_sanitized(record, self.cleaner):
             return True
 
         try:
@@ -313,6 +377,7 @@ class LogPrivacyFilter(logging.Filter):
                 max_chars=DEFAULT_MAX_RENDER_CHARS,
             )
             _replace_record_with_marker(record, marker)
+            _remember_sanitized(record, self.cleaner)
             return True
         except InputLimitExceededError as exc:
             marker = sanitize_output_text(
@@ -320,8 +385,10 @@ class LogPrivacyFilter(logging.Filter):
                 max_chars=DEFAULT_MAX_RENDER_CHARS,
             )
             _replace_record_with_marker(record, marker)
+            _remember_sanitized(record, self.cleaner)
             return True
 
+        _remember_sanitized(record, self.cleaner)
         return True
 
 

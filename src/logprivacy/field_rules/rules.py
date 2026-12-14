@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from re import Pattern
 from typing import Literal, TypeAlias
 
@@ -114,14 +115,30 @@ class FieldRule:
         return regex_search_with_timeout(compiled, normalized_field)
 
 
+_MAX_CACHED_FIELD_NAME_CHARS = 128
+
+
 def normalize_field_name(field_name: str) -> str:
     """Normalize field names for matching.
 
     Normalization trims surrounding whitespace, case-folds, splits camelCase,
     and treats spaces, hyphens, and underscores as the same separator.
+
+    Results for short names are cached: the same keys are normalized for every
+    logged record, mapping and URL. Long names bypass the cache so untrusted
+    input cannot fill it with large strings.
     """
+    if len(field_name) <= _MAX_CACHED_FIELD_NAME_CHARS:
+        return _normalize_field_name_cached(field_name)
+    return _normalize_field_name(field_name)
+
+
+def _normalize_field_name(field_name: str) -> str:
     stripped = field_name.strip()
     with_acronyms = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", stripped)
     with_boundaries = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", with_acronyms)
     separated = re.sub(r"[\s_-]+", "_", with_boundaries)
     return separated.strip("_").casefold()
+
+
+_normalize_field_name_cached = lru_cache(maxsize=4096)(_normalize_field_name)

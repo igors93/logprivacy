@@ -570,6 +570,11 @@ def _escape_control_characters(
     allow_tab: bool = False,
 ) -> str:
     """Expose control and formatting characters as inert escape sequences."""
+    # ``str.isprintable()`` is false for every Cc, Cf and Cs character (and for
+    # newline and tab), so printable text needs no escaping. This C-level check
+    # avoids a per-character Python loop on the common path.
+    if value.isprintable():
+        return value
     escaped: list[str] = []
     for char in value:
         if char == "\n" and allow_newline:

@@ -29,6 +29,11 @@ All notable changes to this project will be documented in this file.
 
 ### Performance
 
+- Logging overhead drops by about a quarter (~396 → ~300 µs per record in the
+  benchmark): a record that `get_safe_logger()` already cleaned is not cleaned
+  again by its handler filter unless another filter changed it in between,
+  printable text skips the per-character control-character escape, and
+  normalized field names are cached.
 - `CustomRegexRule` reuses the persistent regex worker already used by
   `FieldRule.regex` instead of starting a Python process on every call. On
   Windows and in non-main threads a call drops from ~170 ms to ~0.3 ms.

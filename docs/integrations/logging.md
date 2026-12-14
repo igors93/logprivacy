@@ -57,3 +57,13 @@ handler.
 Production blocking remains unchanged. If a configured blocked category is
 found, `drop_blocked=True` drops the record and `drop_blocked=False` raises
 `LogBlockedError`.
+
+## Performance notes
+
+`get_safe_logger()` installs the same cleaner on the logger and on every
+handler of its namespace, so child loggers are protected too. A record from the
+logger itself is cleaned once: the handler filter recognizes a record that the
+same cleaner already produced and skips it. If any other filter changes the
+message, arguments, exception, stack or any `extra` attribute in between, the
+record is cleaned again. The bookkeeping lives outside the record, so nothing is
+added to `record.__dict__` for formatters or pickling to see.
