@@ -14,6 +14,11 @@ All notable changes to this project will be documented in this file.
   `x-api-key`, `aws_secret_access_key`, `userPassword`), any `Authorization`
   scheme, and passwords in URIs of any scheme. Structured `sensitive_keys`
   match normalized keys that end with a configured key component.
+- `field_rules`, `path_rules` and `allowlist` are applied by `clean()`,
+  `audit()`, `assert_clean()`, the logging filter and `safe_print()`, not only
+  by `to_safe_data()`. Previously `audit()` reported a field-ruled value as safe
+  while `to_safe_data()` masked it. The precedence logic lives in one shared
+  resolver used by every traversal.
 - `SecretRule` detects Google API keys, GitLab, npm, PyPI, SendGrid, Hugging
   Face and Stripe restricted tokens, and PEM private key blocks.
 

@@ -16,7 +16,6 @@ from logprivacy.internal.rendering import (
     safe_render,
     sanitize_output_text,
 )
-from logprivacy.masking.value import mask_sensitive_value
 
 
 def _build_standard_record_attributes() -> frozenset[str]:
@@ -243,21 +242,15 @@ def _sanitize_exception(record: logging.LogRecord, cleaner: Cleaner) -> None:
 
 
 def _sanitize_extra_attributes(record: logging.LogRecord, sanitizer: LoggingValueSanitizer) -> None:
-    """Clean user-provided ``extra`` fields in place."""
+    """Clean user-provided ``extra`` fields in place.
+
+    Each attribute is a named top-level field, so ``sensitive_keys``, field
+    rules, path rules, and the allowlist apply exactly as for a mapping key.
+    """
     for key in tuple(record.__dict__):
         if key in _STANDARD_RECORD_ATTRIBUTES:
             continue
-
-        if sanitizer.cleaner.policy.is_sensitive_key(key):
-            record.__dict__[key] = mask_sensitive_value(
-                record.__dict__[key],
-                category="credential",
-                rule_name="logging_extra",
-                reason="value belongs to a sensitive LogRecord attribute",
-                policy=sanitizer.cleaner.policy,
-            )
-        else:
-            record.__dict__[key] = sanitizer.sanitize(record.__dict__[key])
+        record.__dict__[key] = sanitizer.sanitize_field(key, record.__dict__[key])
 
 
 def _matches_logger_namespace(record_name: str, logger_prefix: str | None) -> bool:

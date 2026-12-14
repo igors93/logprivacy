@@ -9,7 +9,13 @@ from unicodedata import category as unicode_category
 
 from logprivacy.cleaner import Cleaner
 from logprivacy.exceptions import LogBlockedError
+from logprivacy.internal.structured_policy import (
+    StructuredDecision,
+    apply_field_action,
+    is_container,
+)
 from logprivacy.masking.value import mask_sensitive_value
+from logprivacy.path_rules.rules import _TraversalPath
 
 DEFAULT_MAX_RENDER_ITEMS = 100
 DEFAULT_MAX_RENDER_CHARS = 16_384
@@ -79,7 +85,15 @@ class _SafeRenderer:
     max_chars: int
     active: set[int] = field(default_factory=set)
 
-    def render(self, value: Any, *, nested: bool, depth: int, budget: int) -> str:
+    def render(
+        self,
+        value: Any,
+        *,
+        nested: bool,
+        depth: int,
+        budget: int,
+        path: _TraversalPath = (),
+    ) -> str:
         """Render one value without trusting arbitrary ``repr()`` implementations."""
         budget = max(0, min(budget, self.max_chars))
         if budget == 0:
@@ -113,19 +127,21 @@ class _SafeRenderer:
             return _fit_text(repr(value), budget)
 
         if isinstance(value, Mapping):
-            return self._render_mapping(value, nested=nested, depth=depth, budget=budget)
+            return self._render_mapping(value, nested=nested, depth=depth, budget=budget, path=path)
 
         if isinstance(value, tuple):
-            return self._render_tuple(value, nested=nested, depth=depth, budget=budget)
+            return self._render_tuple(value, nested=nested, depth=depth, budget=budget, path=path)
 
         if isinstance(value, list):
-            return self._render_list(value, nested=nested, depth=depth, budget=budget)
+            return self._render_list(value, nested=nested, depth=depth, budget=budget, path=path)
 
         if isinstance(value, Set):
-            return self._render_set(value, nested=nested, depth=depth, budget=budget)
+            return self._render_set(value, nested=nested, depth=depth, budget=budget, path=path)
 
         if isinstance(value, Sequence):
-            return self._render_sequence(value, nested=nested, depth=depth, budget=budget)
+            return self._render_sequence(
+                value, nested=nested, depth=depth, budget=budget, path=path
+            )
 
         rendered = _stringify_unknown(value)
         return self._render_text(
@@ -175,6 +191,7 @@ class _SafeRenderer:
         nested: bool,
         depth: int,
         budget: int,
+        path: _TraversalPath = (),
     ) -> str:
         cycle = self._enter(value, cycle_placeholder="{...}")
         if cycle is not None:
@@ -186,16 +203,27 @@ class _SafeRenderer:
             except Exception:
                 return self._render_failure(value, nested=nested, budget=budget)
 
-            pair_factories: list[tuple[str, Any, bool]] = []
+            structured = self.cleaner._structured
+            pair_factories: list[tuple[str, Any, bool, StructuredDecision | None, str]] = []
             for key, item in items:
                 key_text, rendered_key = self._prepare_mapping_key(key, budget=budget)
                 sensitive = self._is_sensitive_key_text(key_text)
-                pair_factories.append((rendered_key, item, sensitive))
+                decision: StructuredDecision | None = None
+                if structured.active and type(key) in _TRUSTED_KEY_TYPES:
+                    decision = structured.decide(
+                        (*path, key_text),
+                        field_name=key_text,
+                        value=item,
+                        sensitive_key=sensitive,
+                    )
+                    if _omitted(decision, item):
+                        continue
+                pair_factories.append((rendered_key, item, sensitive, decision, key_text))
 
             parts: list[str] = []
             used = 2  # opening and closing braces
 
-            for rendered_key, item, sensitive in pair_factories:
+            for rendered_key, item, sensitive, decision, key_text in pair_factories:
                 separator_cost = 2 if parts else 0
                 available = budget - used - separator_cost
                 if available <= 0:
@@ -206,7 +234,18 @@ class _SafeRenderer:
                 safe_key = _fit_text(rendered_key, key_budget)
                 value_budget = max(0, available - len(safe_key) - 2)
 
-                if sensitive:
+                if decision is not None and decision.kind == "rule":
+                    replacement = self._rule_replacement(decision, item)
+                    rendered_item = _fit_text(repr(replacement), value_budget)
+                elif decision is not None and decision.kind == "traverse":
+                    rendered_item = self.render(
+                        item,
+                        nested=True,
+                        depth=depth + 1,
+                        budget=value_budget,
+                        path=(*path, key_text),
+                    )
+                elif sensitive:
                     replacement = mask_sensitive_value(
                         item,
                         category="credential",
@@ -251,6 +290,7 @@ class _SafeRenderer:
         nested: bool,
         depth: int,
         budget: int,
+        path: _TraversalPath = (),
     ) -> str:
         return self._render_iterable_container(
             value,
@@ -260,6 +300,7 @@ class _SafeRenderer:
             nested=nested,
             depth=depth,
             budget=budget,
+            path=path,
             single_item_suffix=",",
         )
 
@@ -270,6 +311,7 @@ class _SafeRenderer:
         nested: bool,
         depth: int,
         budget: int,
+        path: _TraversalPath = (),
     ) -> str:
         return self._render_iterable_container(
             value,
@@ -279,6 +321,7 @@ class _SafeRenderer:
             nested=nested,
             depth=depth,
             budget=budget,
+            path=path,
         )
 
     def _render_set(
@@ -288,6 +331,7 @@ class _SafeRenderer:
         nested: bool,
         depth: int,
         budget: int,
+        path: _TraversalPath = (),
     ) -> str:
         if isinstance(value, frozenset):
             opening, closing, empty = "frozenset({", "})", "frozenset()"
@@ -302,6 +346,7 @@ class _SafeRenderer:
             nested=nested,
             depth=depth,
             budget=budget,
+            path=path,
             empty_representation=empty,
         )
 
@@ -312,6 +357,7 @@ class _SafeRenderer:
         nested: bool,
         depth: int,
         budget: int,
+        path: _TraversalPath = (),
     ) -> str:
         return self._render_iterable_container(
             value,
@@ -321,6 +367,7 @@ class _SafeRenderer:
             nested=nested,
             depth=depth,
             budget=budget,
+            path=path,
         )
 
     def _render_iterable_container(
@@ -335,6 +382,7 @@ class _SafeRenderer:
         budget: int,
         single_item_suffix: str = "",
         empty_representation: str | None = None,
+        path: _TraversalPath = (),
     ) -> str:
         cycle = self._enter(value, cycle_placeholder=cycle_placeholder)
         if cycle is not None:
@@ -351,20 +399,39 @@ class _SafeRenderer:
 
             parts: list[str] = []
             used = len(opening) + len(closing)
+            structured = self.cleaner._structured
 
-            for item in items:
+            for index, item in enumerate(items):
                 separator_cost = 2 if parts else 0
                 available = budget - used - separator_cost
                 if available <= 0:
                     truncated = True
                     break
 
-                rendered = self.render(
-                    item,
-                    nested=True,
-                    depth=depth + 1,
-                    budget=available,
-                )
+                child_path = (*path, index)
+                if structured.active:
+                    decision = structured.decide(child_path, field_name=None, value=item)
+                    if _omitted(decision, item):
+                        continue
+                    if decision.kind == "rule":
+                        rendered = _fit_text(
+                            repr(self._rule_replacement(decision, item)), available
+                        )
+                    else:
+                        rendered = self.render(
+                            item,
+                            nested=True,
+                            depth=depth + 1,
+                            budget=available,
+                            path=child_path,
+                        )
+                else:
+                    rendered = self.render(
+                        item,
+                        nested=True,
+                        depth=depth + 1,
+                        budget=available,
+                    )
                 if parts:
                     used += 2
                 parts.append(rendered)
@@ -424,6 +491,16 @@ class _SafeRenderer:
         )
         return key_text, rendered
 
+    def _rule_replacement(self, decision: StructuredDecision, item: Any) -> str:
+        """Return the safe replacement for a value selected by a structured rule."""
+        replacement, _ = apply_field_action(
+            decision,
+            item,
+            policy=self.cleaner.policy,
+            clean_text=self.cleaner.clean_text,
+        )
+        return replacement
+
     def _is_sensitive_key_text(self, key_text: str) -> bool:
         """Classify a stable string value without invoking a user key again."""
         try:
@@ -453,6 +530,17 @@ class _SafeRenderer:
             remaining = max(0, budget - current)
             if remaining:
                 parts[-1] = _fit_text(parts[-1], max(1, len(parts[-1]) - marker_cost + remaining))
+
+
+_TRUSTED_KEY_TYPES = frozenset({str, *_EXACT_PRIMITIVE_TYPES, *_EXACT_BYTE_TYPES})
+
+
+def _omitted(decision: StructuredDecision, item: Any) -> bool:
+    """Return whether a child must be left out of the rendered output."""
+    if decision.kind == "omit":
+        return True
+    # At a parent-prefix allowlist path only a container may be emitted.
+    return decision.allowlist_prefix and (decision.kind != "traverse" or not is_container(item))
 
 
 def _take_limited(values: Iterable[Any], limit: int) -> tuple[list[Any], bool]:

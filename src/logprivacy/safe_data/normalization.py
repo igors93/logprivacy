@@ -19,9 +19,18 @@ from uuid import UUID
 from logprivacy.adapters import AdapterRegistry
 from logprivacy.adapters.registry import _AdapterResolution
 from logprivacy.cleaner import Cleaner
-from logprivacy.exceptions import LogBlockedError
-from logprivacy.exceptions.errors import PseudonymizationConfigurationError
 from logprivacy.field_rules import FieldRule
+from logprivacy.internal.structured_policy import (
+    OMIT,
+    REMOVED_PLACEHOLDER,
+    TRUNCATED_FIELD_PLACEHOLDER,
+    StructuredDecision,
+    StructuredPolicy,
+    _OmitSentinel,
+    apply_field_action,
+    is_definitely_scalar,
+    mask_field_value,
+)
 from logprivacy.internal.traversal import (
     ERROR_MAPPING_KEY,
     LIMIT_ADAPTER_ERROR,
@@ -39,26 +48,25 @@ from logprivacy.internal.traversal import (
     TraversalState,
     safe_mapping_key_text,
 )
-from logprivacy.masking.value import mask_sensitive_value
-from logprivacy.path_rules.allowlist import _AllowlistMatcher, _AllowlistPathMatch
 from logprivacy.path_rules.rules import PathRule, _TraversalPath
 from logprivacy.policy import CleanerPolicy
 from logprivacy.result import SafeDataResult, SafeDataStats
 from logprivacy.typing import JSONValue
 
 NON_FINITE_NUMBER_PLACEHOLDER = "[NON_FINITE_NUMBER]"
-REMOVED_PLACEHOLDER = "[REMOVED]"
-TRUNCATED_FIELD_PLACEHOLDER = "[TRUNCATED]"
+__all__ = [
+    "NON_FINITE_NUMBER_PLACEHOLDER",
+    "REMOVED_PLACEHOLDER",
+    "TRUNCATED_FIELD_PLACEHOLDER",
+    "to_safe_data",
+    "to_safe_data_with_result",
+]
 
 _EXACT_BYTE_TYPES = frozenset({bytes, bytearray, memoryview})
 _SAFE_TYPE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
-class _OmitSentinel:
-    __slots__ = ()
-
-
-_OMIT = _OmitSentinel()
+_OMIT = OMIT
 
 
 def to_safe_data(
@@ -125,15 +133,11 @@ class _SafeDataNormalizer:
     policy: CleanerPolicy
     adapters: AdapterRegistry
     _cleaner: Cleaner = field(init=False, repr=False)
-    _allowlist: _AllowlistMatcher = field(init=False, repr=False)
-    _allowlist_active: bool = field(init=False, repr=False)
+    _structured: StructuredPolicy = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._cleaner = Cleaner(policy=self.policy)
-        self._allowlist = _AllowlistMatcher(
-            self.policy.allowlist if self.policy.allowlist is not None else ()
-        )
-        self._allowlist_active = self.policy.allowlist is not None
+        self._structured = self._cleaner._structured
 
     def normalize_with_result(self, value: object) -> SafeDataResult:
         state = TraversalState(remaining_items=self.policy.max_items)
@@ -620,122 +624,34 @@ class _SafeDataNormalizer:
         keeps exact rules such as ``items.1`` stable even when ``items.0`` is
         removed by the allowlist.
         """
-        path_rules = self._matching_path_rules(path)
-        field_rules = self._matching_field_rules(field_name) if field_name is not None else ()
+        decision = self._structured.decide(
+            path,
+            field_name=field_name,
+            value=value,
+            sensitive_key=sensitive_key,
+        )
+        if decision.kind == "omit":
+            counters.not_allowed += 1
+            return _OMIT
 
-        # ``block`` is a security boundary, not an ordinary first-match action.
-        # A later block rule must not be bypassed by an earlier mask/remove rule,
-        # nor by an allowlist that would otherwise omit the field.
-        blocking_path_rule = next((rule for rule in path_rules if rule.action == "block"), None)
-        if blocking_path_rule is not None:
-            counters.path_rule_matches += 1
-            return self._apply_action(
-                blocking_path_rule.action,
-                value,
-                depth=depth,
-                state=state,
-                counters=counters,
-                path=path,
-                max_chars=blocking_path_rule.max_chars,
-                category=blocking_path_rule.category,
-            )
-
-        blocking_field_rule = next((rule for rule in field_rules if rule.action == "block"), None)
-        if blocking_field_rule is not None:
-            counters.field_rule_matches += 1
-            return self._apply_action(
-                blocking_field_rule.action,
-                value,
-                depth=depth,
-                state=state,
-                counters=counters,
-                path=path,
-                max_chars=blocking_field_rule.max_chars,
-                category=blocking_field_rule.category,
-            )
-
-        # The allowlist is an output boundary. After blocking rules have had a
-        # chance to stop the operation, a path that is not allowed must not be
-        # reintroduced by a mask, truncate, remove, or pseudonymize rule.
-        allowlist_match: _AllowlistPathMatch = "exact"
-        if self._allowlist_active:
-            allowlist_match = self._allowlist.match_path(path)
-            if allowlist_match == "none":
-                counters.not_allowed += 1
-                return _OMIT
-            if allowlist_match == "prefix" and _is_definitely_scalar(value):
-                counters.not_allowed += 1
-                return _OMIT
-
-        path_rule = next((rule for rule in path_rules if rule.action != "block"), None)
-        if path_rule is not None:
-            counters.path_rule_matches += 1
-            processed = self._apply_action(
-                path_rule.action,
-                value,
-                depth=depth,
-                state=state,
-                counters=counters,
-                path=path,
-                max_chars=path_rule.max_chars,
-                category=path_rule.category,
-            )
-            return self._omit_non_container_prefix_result(
-                processed,
-                allowlist_match=allowlist_match,
-                counters=counters,
-            )
-
-        if field_name is not None:
-            field_rule = next((rule for rule in field_rules if rule.action != "block"), None)
-            if field_rule is not None:
+        if decision.kind == "rule":
+            if decision.source == "path_rule":
+                counters.path_rule_matches += 1
+            else:
                 counters.field_rule_matches += 1
-                processed = self._apply_action(
-                    field_rule.action,
-                    value,
-                    depth=depth,
-                    state=state,
-                    counters=counters,
-                    path=path,
-                    max_chars=field_rule.max_chars,
-                    category=field_rule.category,
-                )
-                return self._omit_non_container_prefix_result(
-                    processed,
-                    allowlist_match=allowlist_match,
-                    counters=counters,
-                )
+            processed: JSONValue = self._apply_decision(decision, value, counters=counters)
+        elif decision.kind == "sensitive_key":
+            processed = self._mask_field_value(value, counters=counters)
+        else:
+            processed = self._normalize(
+                value,
+                depth=depth,
+                state=state,
+                counters=counters,
+                path=path,
+            )
 
-            if sensitive_key:
-                processed = self._mask_field_value(value, counters=counters)
-                return self._omit_non_container_prefix_result(
-                    processed,
-                    allowlist_match=allowlist_match,
-                    counters=counters,
-                )
-
-        processed = self._normalize(
-            value,
-            depth=depth,
-            state=state,
-            counters=counters,
-            path=path,
-        )
-        return self._omit_non_container_prefix_result(
-            processed,
-            allowlist_match=allowlist_match,
-            counters=counters,
-        )
-
-    @staticmethod
-    def _omit_non_container_prefix_result(
-        processed: JSONValue,
-        *,
-        allowlist_match: _AllowlistPathMatch,
-        counters: _NormalizationCounters,
-    ) -> JSONValue | _OmitSentinel:
-        """Drop scalar output that only matched a parent-prefix allowlist path."""
-        if allowlist_match == "prefix" and not isinstance(processed, (dict, list)):
+        if decision.allowlist_prefix and not isinstance(processed, (dict, list)):
             counters.not_allowed += 1
             return _OMIT
         return processed
@@ -760,65 +676,32 @@ class _SafeDataNormalizer:
         """Return the first matching field rule for compatibility with internal callers."""
         return next(iter(self._matching_field_rules(field_name)), None)
 
-    def _apply_action(
+    def _apply_decision(
         self,
-        action: str,
+        decision: StructuredDecision,
         value: object,
         *,
-        depth: int,
-        state: TraversalState,
         counters: _NormalizationCounters,
-        path: _TraversalPath,
-        max_chars: int | None,
-        category: str,
     ) -> JSONValue:
-        del depth, state, path  # Reserved for action implementations that need traversal context.
-
-        if action == "mask":
-            return self._mask_field_value(value, counters=counters)
-        if action == "remove":
+        replacement, outcome = apply_field_action(
+            decision,
+            value,
+            policy=self.policy,
+            clean_text=lambda text: self._clean_text(text, counters=counters),
+        )
+        if outcome == "masked":
+            counters.masked += 1
+        elif outcome == "removed":
             counters.removed += 1
-            return REMOVED_PLACEHOLDER
-        if action == "truncate":
-            text = _truncatable_text(value)
-            if text is None or max_chars is None:
-                counters.truncated += 1
-                return TRUNCATED_FIELD_PLACEHOLDER
-            cleaned = self._clean_text(text, counters=counters)
-            if len(cleaned) <= max_chars:
-                return cleaned
+        elif outcome == "truncated":
             counters.truncated += 1
-            return cleaned[:max_chars] + TRUNCATED_FIELD_PLACEHOLDER
-        if action == "block":
-            raise LogBlockedError(
-                "LogPrivacy blocked a field by policy",
-                categories=("field",),
-            )
-        if action == "pseudonymize":
-            pseudonymizer = self.policy.pseudonymizer
-            if pseudonymizer is None:
-                raise PseudonymizationConfigurationError(
-                    "pseudonymize action requires a pseudonymizer configured via "
-                    "policy.with_pseudonymizer(HMACMaskingStrategy(key=...))"
-                )
-            text = _pseudonymizable_text(value)
-            if text is None:
-                return self._mask_field_value(value, counters=counters)
-            effective_category = category or "credential"
+        elif outcome == "pseudonymized":
             counters.pseudonymized += 1
-            return pseudonymizer.mask_value(text, effective_category)
-
-        return self._mask_field_value(value, counters=counters)
+        return replacement
 
     def _mask_field_value(self, value: object, *, counters: _NormalizationCounters) -> str:
         counters.masked += 1
-        return mask_sensitive_value(
-            value,
-            category="credential",
-            rule_name="field_rule",
-            reason="value belongs to a sensitive structured field",
-            policy=self.policy,
-        )
+        return mask_field_value(value, policy=self.policy)
 
     def _clean_text(self, value: str, *, counters: _NormalizationCounters) -> str:
         result = self._cleaner.clean_with_result(value)
@@ -826,38 +709,7 @@ class _SafeDataNormalizer:
         return result.cleaned
 
 
-def _is_definitely_scalar(value: object) -> bool:
-    """Return whether ``value`` cannot contain an allowlisted descendant.
-
-    Exact primitive types and built-in scalar value objects are safe to classify
-    immediately. Unknown custom objects are not classified as scalar here
-    because a registered adapter may convert them into a mapping or sequence;
-    their normalized result is checked after adapter processing instead.
-    """
-    value_type = type(value)
-    if value is None or value_type in {bool, int, float, str, bytes, bytearray, memoryview}:
-        return True
-    return isinstance(value, (Enum, Decimal, DateTime, Date, Time, UUID, Path))
-
-
-def _truncatable_text(value: object) -> str | None:
-    value_type = type(value)
-    if value_type is str:
-        return cast(str, value)
-    if value_type in _EXACT_BYTE_TYPES:
-        return bytes(cast(Any, value)).decode("utf-8", errors="replace")
-    return None
-
-
-def _pseudonymizable_text(value: object) -> str | None:
-    value_type = type(value)
-    if value_type is str:
-        return cast(str, value)
-    if value_type in _EXACT_BYTE_TYPES:
-        return bytes(cast(Any, value)).decode("utf-8", errors="replace")
-    if value_type in (int, float):
-        return str(value)
-    return None
+_is_definitely_scalar = is_definitely_scalar
 
 
 def _unique_json_key(candidate: str, existing: dict[str, JSONValue]) -> str:

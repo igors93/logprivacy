@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from logprivacy.internal.structured_policy import OMIT
 from logprivacy.internal.traversal import (
     LIMIT_ITERATION_ERROR,
     RECURSIVE_PLACEHOLDER,
@@ -15,6 +16,7 @@ from logprivacy.internal.traversal import (
 
 if TYPE_CHECKING:
     from logprivacy.cleaner import Cleaner
+    from logprivacy.path_rules.rules import _TraversalPath
 
 
 def clean_sequence(
@@ -22,6 +24,7 @@ def clean_sequence(
     cleaner: Cleaner,
     depth: int,
     state: TraversalState,
+    path: _TraversalPath = (),
 ) -> Any:
     """Return a bounded cleaned sequence with explicit fail-closed markers."""
     sequence_id = id(sequence)
@@ -38,6 +41,7 @@ def clean_sequence(
             cleaned.append(UNAVAILABLE_PLACEHOLDER)
             return tuple(cleaned) if isinstance(sequence, tuple) else cleaned
 
+        index = 0
         while True:
             try:
                 item = next(iterator)
@@ -51,6 +55,22 @@ def clean_sequence(
             if not state.consume_item():
                 cleaned.append(TRUNCATED_PLACEHOLDER)
                 break
+
+            current_index = index
+            index += 1
+            if cleaner._structured.active:
+                child_path = (*path, current_index)
+                decision = cleaner._structured.decide(child_path, field_name=None, value=item)
+                result = cleaner._clean_structured_child(
+                    decision,
+                    item,
+                    depth=depth + 1,
+                    state=state,
+                    path=child_path,
+                )
+                if result is not OMIT:
+                    cleaned.append(result)
+                continue
 
             cleaned.append(
                 cleaner._clean_value(

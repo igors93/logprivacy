@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from logprivacy.internal.structured_policy import OMIT
 from logprivacy.internal.traversal import (
     ERROR_MAPPING_KEY,
     LIMIT_ITERATION_ERROR,
@@ -19,6 +20,7 @@ from logprivacy.masking.value import mask_sensitive_value
 
 if TYPE_CHECKING:
     from logprivacy.cleaner import Cleaner
+    from logprivacy.path_rules.rules import _TraversalPath
 
 
 def clean_mapping(
@@ -26,8 +28,13 @@ def clean_mapping(
     cleaner: Cleaner,
     depth: int,
     state: TraversalState,
+    path: _TraversalPath = (),
 ) -> dict[Any, Any]:
-    """Return a bounded cleaned dictionary copy that fails closed."""
+    """Return a bounded cleaned dictionary copy that fails closed.
+
+    ``path`` is the structured traversal path of ``mapping``; it is only used
+    when the policy configures field rules, path rules, or an allowlist.
+    """
     mapping_id = id(mapping)
     if mapping_id in state.active:
         return {ERROR_MAPPING_KEY: RECURSIVE_PLACEHOLDER}
@@ -56,6 +63,25 @@ def clean_mapping(
                 break
 
             key_text, trusted_key = safe_mapping_key_text(key)
+            structured_result: Any = None
+            if trusted_key and cleaner._structured.active:
+                child_path = (*path, key_text)
+                decision = cleaner._structured.decide(
+                    child_path,
+                    field_name=key_text,
+                    value=value,
+                    sensitive_key=cleaner.policy.is_sensitive_key(key_text),
+                )
+                structured_result = cleaner._clean_structured_child(
+                    decision,
+                    value,
+                    depth=depth + 1,
+                    state=state,
+                    path=child_path,
+                )
+                if structured_result is OMIT:
+                    continue
+
             if trusted_key:
                 cleaned_key_text = cleaner.clean_text(key_text)
                 preferred_key: Any = (
@@ -67,7 +93,9 @@ def clean_mapping(
                 preferred_key = cleaner._sanitize_location_text(key_text)
             output_key = _unique_output_key(preferred_key, cleaned)
 
-            if not trusted_key or cleaner.policy.is_sensitive_key(key_text):
+            if trusted_key and cleaner._structured.active:
+                cleaned[output_key] = structured_result
+            elif not trusted_key or cleaner.policy.is_sensitive_key(key_text):
                 cleaned[output_key] = mask_sensitive_value(
                     value,
                     category="credential",

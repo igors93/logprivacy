@@ -158,3 +158,32 @@ configured key or **ends with** one at a component boundary. With the defaults,
 `refreshToken` are sensitive, while `password_policy`, `token_count` and
 `max_tokens` are not. Custom keys behave the same way: with
 `sensitive_keys=("ssn",)`, `customer_ssn` is also masked.
+
+---
+
+## Structured controls apply to every API
+
+`field_rules`, `path_rules`, `allowlist` and `sensitive_keys` mean the same
+thing wherever a policy is used: `clean()`, `audit()` and `assert_clean()`,
+`to_safe_data()` and the JSONL helpers, `get_safe_logger()` /
+`LogPrivacyFilter`, and `safe_print()`.
+
+Precedence for one field:
+
+1. a `block` path rule, then a `block` field rule (raises `LogBlockedError`);
+2. the allowlist — paths it does not cover are omitted from the output;
+3. the first matching path rule;
+4. the first matching field rule;
+5. `sensitive_keys`;
+6. ordinary cleaning of the value.
+
+Entry-point specifics:
+
+- `audit()` evaluates the value as `clean()` would emit it. A field selected by
+  a rule or a sensitive key is reported as a finding; a field the allowlist
+  omits is not inspected. `truncate` fields are scanned for the part that is
+  kept.
+- In logging, each `extra` attribute is a top-level field and each positional
+  argument is its own root (a dict passed as `%s` is matched like the argument
+  of `clean()`). Attributes and named `%(key)s` arguments the allowlist omits
+  are replaced with `[REMOVED]` so format strings keep working.

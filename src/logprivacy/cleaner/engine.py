@@ -17,6 +17,14 @@ from logprivacy.internal.pipeline import (
     TextRedactor,
     TextScanner,
 )
+from logprivacy.internal.structured_policy import (
+    OMIT,
+    StructuredDecision,
+    StructuredPolicy,
+    apply_field_action,
+    audit_text_for_rule,
+    is_container,
+)
 from logprivacy.internal.traversal import (
     LIMIT_ITERATION_ERROR,
     LIMIT_MAX_DEPTH,
@@ -30,6 +38,8 @@ from logprivacy.internal.traversal import (
     safe_mapping_key_text,
 )
 from logprivacy.masking.strategy import PlaceholderMaskingStrategy
+from logprivacy.masking.value import mask_sensitive_value
+from logprivacy.path_rules.rules import _TraversalPath
 from logprivacy.policy import CleanerPolicy
 from logprivacy.result import Finding, RedactionResult
 from logprivacy.rules.set import RuleSet
@@ -39,6 +49,35 @@ from logprivacy.structured.sequence import clean_sequence
 _EXACT_BYTE_TYPES = frozenset({bytes, bytearray, memoryview})
 _EXACT_SCALAR_TYPES = frozenset({int, float, complex, bool})
 _SAFE_TYPE_NAME_PATTERN = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _sensitive_key_finding(location: str, value: Any) -> Finding:
+    """Return the finding for a value masked because of its key.
+
+    The span covers the whole value and is never empty, matching text findings.
+    """
+    return Finding(
+        rule_name="sensitive_key",
+        category="credential",
+        start=0,
+        end=len(_sensitive_value_marker(value) or "<empty>"),
+        reason="value is associated with a policy-sensitive key",
+        location=location,
+    )
+
+
+def _sensitive_value_marker(value: Any) -> str:
+    """Return concrete safe-to-convert values or a non-sensitive type marker."""
+    value_type = type(value)
+    if value is None:
+        return ""
+    if value_type is str:
+        return cast(str, value)
+    if value_type in _EXACT_BYTE_TYPES:
+        return bytes(value).decode("utf-8", errors="replace")
+    if value_type in _EXACT_SCALAR_TYPES:
+        return repr(value)
+    return f"<{value_type.__name__}>"
 
 
 def _unsupported_type_marker(value: object) -> str:
@@ -62,6 +101,7 @@ class Cleaner:
     _resolver: FindingResolver = field(init=False, repr=False)
     _redactor: TextRedactor = field(init=False, repr=False)
     _placeholder_redactor: TextRedactor = field(init=False, repr=False)
+    _structured: StructuredPolicy = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Build the text pipeline once and validate the rule set eagerly."""
@@ -81,6 +121,7 @@ class Cleaner:
             "_placeholder_redactor",
             TextRedactor(rule_set, PlaceholderMaskingStrategy()),
         )
+        object.__setattr__(self, "_structured", StructuredPolicy(self.policy))
 
     # ------------------------------------------------------------------
     # Public API
@@ -114,12 +155,17 @@ class Cleaner:
         ``report.safe`` is true only when the complete value was inspected within
         ``max_depth``, ``max_items``, and ``max_findings`` and no sensitive value
         was found.
+
+        Structured controls are evaluated as ``clean()`` applies them: a field
+        selected by a field rule, path rule, or ``sensitive_keys`` is reported
+        as a finding, and a field the allowlist omits from the output is not
+        inspected.
         """
         state = TraversalState(
             remaining_items=self.policy.max_items,
             remaining_findings=self.policy.max_findings,
         )
-        findings = self._collect_audit_findings(value, depth=0, state=state)
+        findings = self._collect_audit_findings(value, depth=0, state=state, tpath=())
         return AuditReport(
             findings,
             complete=state.complete,
@@ -133,8 +179,13 @@ class Cleaner:
         depth: int,
         state: TraversalState,
         path: str = "$",
+        tpath: _TraversalPath | None = None,
     ) -> tuple[Finding, ...]:
-        """Recursively collect findings while respecting global traversal budgets."""
+        """Recursively collect findings while respecting global traversal budgets.
+
+        ``path`` is the human-readable location; ``tpath`` is the structured
+        traversal path used by path rules and the allowlist.
+        """
         if depth > self.policy.max_depth:
             state.mark_limit(LIMIT_MAX_DEPTH)
             return ()
@@ -148,13 +199,13 @@ class Cleaner:
             return self._bounded_findings(text, state, path=path)
 
         if isinstance(value, Mapping):
-            return self._audit_mapping(value, depth=depth, state=state, path=path)
+            return self._audit_mapping(value, depth=depth, state=state, path=path, tpath=tpath)
 
         if value_type is range:
             return ()
 
         if isinstance(value, Sequence):
-            return self._audit_sequence(value, depth=depth, state=state, path=path)
+            return self._audit_sequence(value, depth=depth, state=state, path=path, tpath=tpath)
 
         if value is None or value_type in _EXACT_SCALAR_TYPES:
             return ()
@@ -173,6 +224,7 @@ class Cleaner:
         depth: int,
         state: TraversalState,
         path: str = "$",
+        tpath: _TraversalPath | None = None,
     ) -> tuple[Finding, ...]:
         """Audit a mapping without looping forever or trusting arbitrary keys."""
         value_id = id(value)
@@ -201,21 +253,38 @@ class Cleaner:
                     break
 
                 key_text, trusted = safe_mapping_key_text(key)
+                decision: StructuredDecision | None = None
+                child_tpath: _TraversalPath | None = None
+                if trusted and self._structured.active:
+                    child_tpath = (*(tpath or ()), key_text)
+                    decision = self._structured.decide(
+                        child_tpath,
+                        field_name=key_text,
+                        value=item,
+                        sensitive_key=self.policy.is_sensitive_key(key_text),
+                    )
+                    if decision.kind == "omit":
+                        continue
+
                 safe_key = self._sanitize_location_text(key_text)
                 child_path = append_mapping_key(path, safe_key)
                 findings.extend(self._bounded_findings(key_text, state, path=child_path))
 
-                if self.policy.is_sensitive_key(key):
-                    matched = self._sensitive_value_marker(item) or "<empty>"
-                    finding = Finding(
-                        rule_name="sensitive_key",
-                        category="credential",
-                        start=0,
-                        end=len(matched),
-                        reason="value is associated with a policy-sensitive key",
-                        location=child_path,
+                if decision is not None:
+                    findings.extend(
+                        self._audit_structured_child(
+                            decision,
+                            item,
+                            depth=depth + 1,
+                            state=state,
+                            path=child_path,
+                            tpath=child_tpath,
+                        )
                     )
-                    findings.extend(state.take_findings((finding,)))
+                elif self.policy.is_sensitive_key(key):
+                    findings.extend(
+                        state.take_findings((_sensitive_key_finding(child_path, item),))
+                    )
                 else:
                     findings.extend(
                         self._collect_audit_findings(
@@ -236,6 +305,7 @@ class Cleaner:
         depth: int,
         state: TraversalState,
         path: str = "$",
+        tpath: _TraversalPath | None = None,
     ) -> tuple[Finding, ...]:
         """Audit a sequence with cycle, iteration, and item-budget protection."""
         value_id = id(value)
@@ -266,17 +336,74 @@ class Cleaner:
 
                 if not state.consume_item():
                     break
+                child_path = append_sequence_index(path, current_index)
+                if self._structured.active:
+                    child_tpath = (*(tpath or ()), current_index)
+                    decision = self._structured.decide(child_tpath, field_name=None, value=item)
+                    findings.extend(
+                        self._audit_structured_child(
+                            decision,
+                            item,
+                            depth=depth + 1,
+                            state=state,
+                            path=child_path,
+                            tpath=child_tpath,
+                        )
+                    )
+                    continue
                 findings.extend(
                     self._collect_audit_findings(
                         item,
                         depth=depth + 1,
                         state=state,
-                        path=append_sequence_index(path, current_index),
+                        path=child_path,
                     )
                 )
             return tuple(findings)
         finally:
             state.active.discard(value_id)
+
+    def _audit_structured_child(
+        self,
+        decision: StructuredDecision,
+        value: Any,
+        *,
+        depth: int,
+        state: TraversalState,
+        path: str,
+        tpath: _TraversalPath | None,
+    ) -> tuple[Finding, ...]:
+        """Audit one child exactly as ``clean()`` would emit it under ``decision``."""
+        if decision.kind == "omit":
+            return ()
+        if decision.allowlist_prefix and (decision.kind != "traverse" or not is_container(value)):
+            # Only a container may be emitted at a parent-prefix path.
+            return ()
+        if decision.kind == "traverse":
+            return self._collect_audit_findings(
+                value,
+                depth=depth,
+                state=state,
+                path=path,
+                tpath=tpath,
+            )
+        if decision.kind == "rule":
+            text = audit_text_for_rule(decision, value)
+            if text is not None:
+                return self._bounded_findings(text, state, path=path)
+            if decision.action == "truncate":
+                return ()
+            finding = Finding(
+                rule_name=decision.source or "field_rule",
+                category=decision.category or "credential",
+                start=0,
+                end=len(_sensitive_value_marker(value) or "<empty>"),
+                reason=f"value is selected by a structured {decision.action!r} rule",
+                location=path,
+            )
+            return state.take_findings((finding,))
+
+        return state.take_findings((_sensitive_key_finding(path, value),))
 
     def _sanitize_location_text(self, text: str) -> str:
         """Redact a bounded safe label without applying block-mode side effects."""
@@ -306,20 +433,6 @@ class Cleaner:
         if path:
             findings = tuple(f.with_location(path) for f in findings)
         return state.take_findings(findings)
-
-    @staticmethod
-    def _sensitive_value_marker(value: Any) -> str:
-        """Return concrete safe-to-convert values or a non-sensitive type marker."""
-        value_type = type(value)
-        if value is None:
-            return ""
-        if value_type is str:
-            return cast(str, value)
-        if value_type in _EXACT_BYTE_TYPES:
-            return bytes(value).decode("utf-8", errors="replace")
-        if value_type in _EXACT_SCALAR_TYPES:
-            return repr(value)
-        return f"<{value_type.__name__}>"
 
     def explain(self, text: str) -> str:
         """Return a human-readable explanation of what would be redacted and why."""
@@ -359,12 +472,47 @@ class Cleaner:
                 f"LogPrivacy blocked sensitive categories: {joined}", categories=blocked
             )
 
+    def _clean_structured_child(
+        self,
+        decision: StructuredDecision,
+        value: Any,
+        *,
+        depth: int,
+        state: TraversalState,
+        path: _TraversalPath,
+    ) -> Any:
+        """Clean one child under a structured decision; may return ``OMIT``."""
+        if decision.kind == "omit":
+            return OMIT
+        if decision.kind == "rule":
+            result: Any = apply_field_action(
+                decision,
+                value,
+                policy=self.policy,
+                clean_text=self.clean_text,
+            )[0]
+        elif decision.kind == "sensitive_key":
+            result = mask_sensitive_value(
+                value,
+                category="credential",
+                rule_name="sensitive_key",
+                reason="value belongs to a sensitive mapping key",
+                policy=self.policy,
+            )
+        else:
+            result = self._clean_value(value, depth=depth, state=state, path=path)
+
+        if decision.allowlist_prefix and not isinstance(result, (dict, list, tuple)):
+            return OMIT
+        return result
+
     def _clean_value(
         self,
         value: Any,
         *,
         depth: int,
         state: TraversalState,
+        path: _TraversalPath = (),
     ) -> Any:
         """Recursively clean a value without returning uninspected source branches."""
         if depth > self.policy.max_depth:
@@ -385,13 +533,13 @@ class Cleaner:
             return memoryview(cleaned)
 
         if isinstance(value, Mapping):
-            return clean_mapping(value, self, depth, state)
+            return clean_mapping(value, self, depth, state, path)
 
         if value_type is range:
             return value
 
         if isinstance(value, Sequence) and value_type not in _EXACT_BYTE_TYPES:
-            return clean_sequence(value, self, depth, state)
+            return clean_sequence(value, self, depth, state, path)
 
         if self.policy.clean_unknown_objects and value is not None:
             try:

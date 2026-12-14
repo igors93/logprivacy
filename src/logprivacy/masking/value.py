@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from logprivacy.exceptions import LogBlockedError
 from logprivacy.masking.strategy import MaskingStrategy
-from logprivacy.policy import CleanerPolicy
+
+if TYPE_CHECKING:
+    from logprivacy.policy import CleanerPolicy
 
 _EXACT_SCALAR_TYPES = frozenset({int, float, complex, bool})
 _EXACT_BYTE_TYPES = frozenset({bytes, bytearray, memoryview})
