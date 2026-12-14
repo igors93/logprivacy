@@ -31,7 +31,7 @@ dependencies = []
 [project.optional-dependencies]
 # ruff and mypy decide whether CI passes, so they are pinned exactly: a new
 # release can change formatting or add diagnostics. Dependabot proposes bumps.
-dev = ["build>=1.6,<2", "pytest>=9.2,<10", "ruff==0.16.10", "mypy==2.4.0"]
+dev = ["build>=1.6,<2", "pytest>=9.2,<10", "ruff==0.17.7", "mypy==2.4.1"]
 
 [project.scripts]
 logprivacy = "logprivacy.__main__:main"
