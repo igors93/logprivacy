@@ -53,3 +53,14 @@ GitHub Actions runs the full test suite across:
 Quality checks (formatting, lint, type check) run on Python 3.12 on Linux
 before the test matrix starts. The build job runs after all tests pass and
 verifies the wheel installs cleanly into a fresh virtual environment.
+
+## Tool versions
+
+`ruff` and `mypy` are pinned exactly in the `dev` extra because they decide
+whether CI passes: a new release can change formatting or add diagnostics and
+break an unchanged tree. Dependabot (`.github/dependabot.yml`) opens weekly
+pull requests to bump them and the GitHub Actions versions together.
+
+Markdown files are excluded from `ruff format`: documentation examples keep
+hand-aligned comments, and ruff >= 0.16 would otherwise reformat Python code
+blocks inside them.

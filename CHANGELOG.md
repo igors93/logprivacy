@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- CI is reproducible again: `ruff` and `mypy` are pinned exactly in the `dev`
+  extra, Markdown files are excluded from `ruff format` (ruff 0.16 started
+  formatting code blocks in documentation and failed `--check`), and
+  Dependabot proposes weekly bumps for dev tools and GitHub Actions.
+
 ### Fixed
 
 - `LogPrivacyFormatter` accepts the `logging.Formatter` arguments (`fmt`,

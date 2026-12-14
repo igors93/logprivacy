@@ -29,7 +29,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["build>=1.2", "pytest>=8", "ruff>=0.7", "mypy>=1.10"]
+# ruff and mypy decide whether CI passes, so they are pinned exactly: a new
+# release can change formatting or add diagnostics. Dependabot proposes bumps.
+dev = ["build>=1.6,<2", "pytest>=9.2,<10", "ruff==0.16.10", "mypy==2.4.0"]
 
 [project.scripts]
 logprivacy = "logprivacy.__main__:main"
@@ -52,6 +54,11 @@ addopts = ["--import-mode=importlib"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.ruff.format]
+# Documentation examples keep hand-aligned comments; ruff >= 0.16 would
+# otherwise reformat Python code blocks inside Markdown files.
+exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
