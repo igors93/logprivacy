@@ -110,6 +110,17 @@ print(clean_url(url))
 `clean_url()` keeps the scheme, host, path, and safe query parameters visible.
 Only known sensitive parameter names are redacted.
 
+URLs inside free text get the same treatment from `clean()`:
+
+```python
+clean("GET https://api.example.com/search?page=1&token=abc123 took 12ms")
+# GET https://api.example.com/search?page=1&token=[SECRET] took 12ms
+```
+
+If your URL paths are themselves sensitive, use
+`CleanerPolicy.default().with_rules(UrlRule(redact_full=True), ...)` to replace
+whole URLs with `[URL]`.
+
 ---
 
 ## "I need to clean an old log file"

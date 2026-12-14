@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- URLs inside text keep their context: `clean()` now redacts only the
+  sensitive components of a URL (user information and sensitive query or
+  fragment parameter values, like `clean_url()`) instead of replacing the whole
+  URL with `[URL]`. A plain URL is no longer an audit finding, and URL secrets
+  are reported under `credential`/`secret`, so blocking policies such as
+  `production()` now block them. `UrlRule(redact_full=True)` restores the
+  previous behavior.
 - CI is reproducible again: `ruff` and `mypy` are pinned exactly in the `dev`
   extra, Markdown files are excluded from `ruff format` (ruff 0.16 started
   formatting code blocks in documentation and failed `--check`), and

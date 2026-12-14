@@ -18,10 +18,10 @@ def test_cleaner_can_clean_unknown_objects():
     assert cleaner.clean("john@example.com") == "[EMAIL]"
 
 
-def test_url_wins_over_email_inside_url():
+def test_url_keeps_context_and_email_inside_url_is_redacted():
     cleaner = Cleaner()
     text = "GET https://example.com/users?email=john@example.com"
-    assert cleaner.clean_text(text) == "GET [URL]"
+    assert cleaner.clean_text(text) == "GET https://example.com/users?email=[EMAIL]"
 
 
 def test_block_mode_raises_for_blocked_category():

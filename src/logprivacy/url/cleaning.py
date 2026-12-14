@@ -7,31 +7,15 @@ from urllib.parse import parse_qsl, quote_plus, urlsplit, urlunsplit
 
 from logprivacy.cleaner import Cleaner
 from logprivacy.exceptions import InputLimitExceededError
+from logprivacy.field_rules.rules import normalize_field_name
 from logprivacy.internal.pipeline import DEFAULT_MAX_TEXT_CHARS
+from logprivacy.internal.sensitive_keys import is_url_only_sensitive_key
 from logprivacy.masking.value import mask_sensitive_value
 from logprivacy.policy import CleanerPolicy
 
 _LIMIT_MAX_URL_CHARS = "max_url_chars"
 _LIMIT_MAX_URL_FIELDS = "max_url_fields"
 _MAX_URL_FIELDS = 10_000
-
-# URL-specific secret names that are not always appropriate as global mapping
-# keys.  ``CleanerPolicy.is_sensitive_key()`` remains the primary source of
-# truth, while this set covers OAuth, signed URL, and session parameters.
-_URL_ONLY_SENSITIVE_KEYS = frozenset(
-    {
-        "auth",
-        "auth_token",
-        "authorization_code",
-        "code",
-        "id_token",
-        "key",
-        "session",
-        "session_id",
-        "sig",
-        "signature",
-    }
-)
 
 
 def _normalize_key(key: str) -> str:
@@ -41,13 +25,12 @@ def _normalize_key(key: str) -> str:
 
 def _is_sensitive_parameter(key: str, policy: CleanerPolicy) -> bool:
     """Return whether a URL parameter must be fully redacted."""
-    normalized = _normalize_key(key)
-    return policy.is_sensitive_key(key) or normalized in _URL_ONLY_SENSITIVE_KEYS
+    return policy.is_sensitive_key(key) or is_url_only_sensitive_key(normalize_field_name(key))
 
 
 def _category_for_parameter(key: str) -> str:
     """Return the masking category used for a sensitive URL parameter."""
-    return "email" if _normalize_key(key) == "email" else "secret"
+    return "email" if normalize_field_name(key) == "email" else "secret"
 
 
 def _mask_value(cleaner: Cleaner, value: str, *, category: str, reason: str) -> str:

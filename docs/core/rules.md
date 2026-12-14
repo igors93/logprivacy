@@ -40,3 +40,10 @@ Strict mode adds IP addresses and phone-like values.
 - **ip_address** (strict): IPv4 addresses that are not part of a longer dotted
   sequence (`1.2.3.4.5`) and are not introduced as a version (`version 1.2.3.4`,
   `v1.2.3.4`, `release: 1.2.3.4`).
+- **url**: HTTP(S) URLs in text keep their scheme, host, path and ordinary
+  parameters. User information and the values of sensitive query or fragment
+  parameters (`token`, `password`, `api_key`, `code`, `key`, `sig`,
+  `X-Amz-Signature`, ...) are redacted, as `clean_url()` does; percent-encoded
+  emails in parameter values are redacted too. The rest of the URL is still
+  scanned by the other rules. `UrlRule(redact_full=True)` replaces whole URLs
+  with `[URL]`.

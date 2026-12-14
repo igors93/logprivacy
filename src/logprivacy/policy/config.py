@@ -11,6 +11,11 @@ if TYPE_CHECKING:
 from logprivacy.exceptions.errors import PolicyConfigurationError
 from logprivacy.field_rules import FieldRule
 from logprivacy.field_rules.rules import normalize_field_name
+from logprivacy.internal.sensitive_keys import (
+    DEFAULT_SENSITIVE_KEYS,
+    build_sensitive_key_index,
+    has_sensitive_suffix,
+)
 from logprivacy.internal.traversal import safe_mapping_key_text
 from logprivacy.masking.strategy import (
     HashMaskingStrategy,
@@ -50,27 +55,7 @@ _DECLARATIVE_FIELDS = frozenset(
     }
 )
 
-_DEFAULT_SENSITIVE_KEYS = (
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "access_key",
-    "access_token",
-    "refresh_token",
-    "client_secret",
-    "private_key",
-    "authorization",
-    "cookie",
-    "set-cookie",
-    "passphrase",
-    "secret_key",
-    "session_id",
-    "sessionid",
-)
+_DEFAULT_SENSITIVE_KEYS = DEFAULT_SENSITIVE_KEYS
 
 
 def _default_rules_sentinel() -> tuple[RedactionRule, ...]:
@@ -139,11 +124,7 @@ class CleanerPolicy:
         object.__setattr__(
             self,
             "_sensitive_key_index",
-            frozenset(
-                normalized
-                for normalized in map(normalize_field_name, self.sensitive_keys)
-                if normalized
-            ),
+            build_sensitive_key_index(self.sensitive_keys),
         )
 
     @classmethod
@@ -229,7 +210,7 @@ class CleanerPolicy:
         key_text, trusted = safe_mapping_key_text(key)
         if not trusted:
             return True
-        return _has_sensitive_suffix(normalize_field_name(key_text), self._sensitive_key_index)
+        return has_sensitive_suffix(normalize_field_name(key_text), self._sensitive_key_index)
 
     @classmethod
     def from_dict(cls, data: object) -> CleanerPolicy:
@@ -411,20 +392,6 @@ class CleanerPolicy:
             sort_keys=sort_keys,
             separators=(",", ":"),
         )
-
-
-def _has_sensitive_suffix(normalized: str, index: frozenset[str]) -> bool:
-    """Return whether ``normalized`` equals or ends with an indexed key component."""
-    if not normalized:
-        return False
-    if normalized in index:
-        return True
-    separator = normalized.find("_")
-    while separator != -1:
-        if normalized[separator + 1 :] in index:
-            return True
-        separator = normalized.find("_", separator + 1)
-    return False
 
 
 def _policy_from_base(value: object) -> CleanerPolicy:
