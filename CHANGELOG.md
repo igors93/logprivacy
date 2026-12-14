@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `LogPrivacyFormatter` accepts the `logging.Formatter` arguments (`fmt`,
+  `datefmt`, `style`, `validate`, `defaults`) with a keyword-only `cleaner`,
+  works with `dictConfig`, and never raises from `format()`, so the stdlib can
+  no longer print the original record to `stderr` through `handleError()`.
+- Credential detection covers prefixed and camelCase keys (`db_password`,
+  `x-api-key`, `aws_secret_access_key`, `userPassword`), any `Authorization`
+  scheme, and passwords in URIs of any scheme. Structured `sensitive_keys`
+  match normalized keys that end with a configured key component.
+- `SecretRule` detects Google API keys, GitLab, npm, PyPI, SendGrid, Hugging
+  Face and Stripe restricted tokens, and PEM private key blocks.
+
 ## 0.6.0 - 2026-06-11
 
 ### Added

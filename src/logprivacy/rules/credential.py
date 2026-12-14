@@ -10,23 +10,56 @@ from logprivacy.masking.strategy import MaskingStrategy
 from logprivacy.masking.value import mask_concrete_value
 from logprivacy.rules.base import RedactionRule
 
+# A key may carry a prefix of identifier components, so ``db_password``,
+# ``x-api-key``, ``aws_secret_access_key``, ``userPassword`` and
+# ``spring.datasource.password`` are all recognized. The sensitive term must
+# start at a component boundary (``_``, ``.``, ``-`` or a camelCase hump) and
+# end the key, which keeps ``token_count``, ``max_tokens``, ``password_policy``
+# and ``tokenizer`` out. Restricting term attempts to component boundaries keeps
+# the scan close to the cost of a plain ``\b`` anchor, and the bounded prefix
+# prevents quadratic work on long identifiers.
+_KEY_PREFIX = r"(?<![\w.-])(?:[\w.-]{0,64}?(?:[_.-]|(?-i:[a-z0-9](?=[A-Z]))))??"
+_SENSITIVE_KEY_TERMS = (
+    r"pass(?:word|wd|phrase)|pwd|secret|token|"
+    r"(?:api|secret|access|private|signing|encryption|master|client)[_-]?key|"
+    r"session[_-]?id|credentials?|authorization|cookie"
+)
+
+# One ``name=value`` authorization parameter, as used by Digest, AWS SigV4 and
+# similar schemes. Values may be quoted.
+_AUTH_PARAM = r"[A-Za-z][\w-]{0,64}=(?:\"[^\"\r\n]{0,4096}\"|[^'\"\s,;&]{0,4096})"
+
 _AUTHORIZATION_PATTERN = re.compile(
     r"(?P<key_quote>['\"]?)"
-    r"(?P<key>\b(?:authorization|proxy[-_]?authorization)\b)"
+    rf"(?P<key>{_KEY_PREFIX}authorization)"
     r"(?P=key_quote)"
     r"(?P<sep>\s*[:=]\s*)"
     r"(?P<quote>['\"]?)"
-    r"(?P<scheme>Bearer|Basic)"
-    r"(?P<scheme_sep>\s+)"
-    r"(?P<value>[^'\"\s,;&]+)"
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9._~+/-]{0,64})"
+    r"(?P<scheme_sep>[ \t]+)"
+    rf"(?P<value>{_AUTH_PARAM}(?:[ \t]*,[ \t]*{_AUTH_PARAM}){{0,64}}|[^'\"\s,;&]+)"
     r"(?P=quote)",
     re.IGNORECASE,
 )
 
+# Credentials embedded in any URI scheme: ``postgresql://user:pass@host``,
+# ``redis://:pass@host``, ``amqp://user:pass@host``. Only the password is
+# redacted; the scheme, user and host remain visible for debugging.
+# Cheap literal guard: the authorization pattern only runs when the header name
+# is present, so ordinary text does not pay for its prefix scan.
+_AUTHORIZATION_HINT = re.compile(r"authorization", re.IGNORECASE)
+
+# The match starts at the ``://`` literal so the regex engine can skip text
+# without it quickly; the scheme stays in place outside the match.
+_URI_CREDENTIAL_PATTERN = re.compile(
+    r"(?P<prefix>://[^\s:/?#@'\"<>]{0,256}:)"
+    r"(?P<value>[^\s/?#@'\"<>]{1,1024})"
+    r"(?=@)"
+)
+
 _CREDENTIAL_PATTERN = re.compile(
     r"(?P<key_quote>['\"]?)"
-    r"(?P<key>\b(?:password|passwd|pwd|secret|api_key|apikey|access_key|access_token|"
-    r"refresh_token|token|client_secret|private_key|auth_token|authorization|cookie|set-cookie)\b)"
+    rf"(?P<key>{_KEY_PREFIX}(?:{_SENSITIVE_KEY_TERMS}))"
     r"(?P=key_quote)"
     r"(?P<sep>\s*[:=]\s*)"
     r"(?:"
@@ -88,7 +121,10 @@ class CredentialRule(RedactionRule):
         matches: list[_DetectedMatch] = []
         authorization_ranges: list[tuple[int, int]] = []
 
-        for match in _AUTHORIZATION_PATTERN.finditer(text):
+        authorization_matches = (
+            _AUTHORIZATION_PATTERN.finditer(text) if _AUTHORIZATION_HINT.search(text) else ()
+        )
+        for match in authorization_matches:
             if max_matches is not None and len(matches) >= max_matches:
                 raise InputLimitExceededError(limit="max_matches", maximum=max_matches)
             scheme = match.group("scheme")
@@ -114,6 +150,25 @@ class CredentialRule(RedactionRule):
                 )
             )
             authorization_ranges.append((match.start(), match.end()))
+
+        for match in _URI_CREDENTIAL_PATTERN.finditer(text):
+            if max_matches is not None and len(matches) >= max_matches:
+                raise InputLimitExceededError(limit="max_matches", maximum=max_matches)
+            matches.append(
+                _DetectedMatch(
+                    rule_name=self.name,
+                    category=self.category,
+                    start=match.start(),
+                    end=match.end(),
+                    matched=match.group(0),
+                    reason="URI user information contains a password",
+                    metadata={
+                        "kind": "uri",
+                        "prefix": match.group("prefix"),
+                        "value": match.group("value"),
+                    },
+                )
+            )
 
         for match in _CREDENTIAL_PATTERN.finditer(text):
             if _ranges_overlap(match.start(), match.end(), authorization_ranges):
@@ -156,6 +211,9 @@ class CredentialRule(RedactionRule):
             reason=match.reason,
             masking=masking,
         )
+
+        if match.metadata.get("kind") == "uri":
+            return f"{match.metadata.get('prefix', '')}{replacement}"
 
         key_assignment = f"{key_quote}{key}{key_quote}{sep}"
         if match.metadata.get("kind") == "authorization":

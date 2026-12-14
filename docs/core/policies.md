@@ -148,4 +148,13 @@ without inspecting its content.
 
 Default sensitive keys include: `password`, `passwd`, `pwd`, `secret`,
 `token`, `api_key`, `apikey`, `access_key`, `access_token`, `refresh_token`,
-`client_secret`, `private_key`, `authorization`, `cookie`, `set-cookie`.
+`client_secret`, `private_key`, `authorization`, `cookie`, `set-cookie`,
+`passphrase`, `secret_key`, `session_id`, `sessionid`.
+
+Keys are normalized before matching: camelCase is split, `-`, spaces and `_`
+are unified, and case is folded. A key is sensitive when it **equals** a
+configured key or **ends with** one at a component boundary. With the defaults,
+`db_password`, `userPassword`, `X-Api-Key`, `aws_secret_access_key` and
+`refreshToken` are sensitive, while `password_policy`, `token_count` and
+`max_tokens` are not. Custom keys behave the same way: with
+`sensitive_keys=("ssn",)`, `customer_ssn` is also masked.

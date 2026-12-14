@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 from logprivacy.exceptions.errors import PolicyConfigurationError
 from logprivacy.field_rules import FieldRule
+from logprivacy.field_rules.rules import normalize_field_name
 from logprivacy.internal.traversal import safe_mapping_key_text
 from logprivacy.masking.strategy import (
     HashMaskingStrategy,
@@ -65,6 +66,10 @@ _DEFAULT_SENSITIVE_KEYS = (
     "authorization",
     "cookie",
     "set-cookie",
+    "passphrase",
+    "secret_key",
+    "session_id",
+    "sessionid",
 )
 
 
@@ -110,6 +115,9 @@ class CleanerPolicy:
     max_items: int = 10_000
     max_findings: int = 1_000
     clean_unknown_objects: bool = False
+    _sensitive_key_index: frozenset[str] = field(
+        default=frozenset(), init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate policy values and load default rules when omitted."""
@@ -127,6 +135,16 @@ class CleanerPolicy:
 
         if type(self.rules) is _RulesNotProvided:
             object.__setattr__(self, "rules", _load_default_rules())
+
+        object.__setattr__(
+            self,
+            "_sensitive_key_index",
+            frozenset(
+                normalized
+                for normalized in map(normalize_field_name, self.sensitive_keys)
+                if normalized
+            ),
+        )
 
     @classmethod
     def default(cls, *, masking: MaskingStrategy | MaskingChoice = "placeholder") -> CleanerPolicy:
@@ -200,13 +218,18 @@ class CleanerPolicy:
         )
 
     def is_sensitive_key(self, key: object) -> bool:
-        """Return whether a mapping key requires fail-closed value redaction."""
+        """Return whether a mapping key requires fail-closed value redaction.
+
+        Keys are normalized like field rules (camelCase split, ``-``/space/``_``
+        unified, case folded). A key is sensitive when it equals a configured
+        sensitive key or ends with one at a component boundary, so with the
+        default ``password`` entry ``db_password``, ``userPassword`` and
+        ``DB-PASSWORD`` are sensitive while ``password_policy`` is not.
+        """
         key_text, trusted = safe_mapping_key_text(key)
         if not trusted:
             return True
-        normalized = key_text.strip().casefold().replace("-", "_")
-        sensitive = {item.casefold().replace("-", "_") for item in self.sensitive_keys}
-        return normalized in sensitive
+        return _has_sensitive_suffix(normalize_field_name(key_text), self._sensitive_key_index)
 
     @classmethod
     def from_dict(cls, data: object) -> CleanerPolicy:
@@ -388,6 +411,20 @@ class CleanerPolicy:
             sort_keys=sort_keys,
             separators=(",", ":"),
         )
+
+
+def _has_sensitive_suffix(normalized: str, index: frozenset[str]) -> bool:
+    """Return whether ``normalized`` equals or ends with an indexed key component."""
+    if not normalized:
+        return False
+    if normalized in index:
+        return True
+    separator = normalized.find("_")
+    while separator != -1:
+        if normalized[separator + 1 :] in index:
+            return True
+        separator = normalized.find("_", separator + 1)
+    return False
 
 
 def _policy_from_base(value: object) -> CleanerPolicy:

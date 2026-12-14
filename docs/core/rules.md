@@ -15,3 +15,19 @@ Built-in rule categories:
 
 Default mode focuses on common web/logging leaks.
 Strict mode adds IP addresses and phone-like values.
+
+## What the built-in rules recognize
+
+- **credential**: `key=value` and `key: value` assignments where the key ends
+  with a sensitive term (`password`, `passwd`, `passphrase`, `pwd`, `secret`,
+  `token`, `api_key`, `secret_key`, `access_key`, `private_key`, `session_id`,
+  `credential(s)`, `authorization`, `cookie`, ...). Prefixes are allowed at a
+  component boundary, so `db_password`, `x-api-key`, `userPassword` and
+  `spring.datasource.password` match while `token_count` and `max_tokens` do
+  not. `Authorization` headers are redacted for any scheme (`Bearer`, `Basic`,
+  `Token`, `Digest`, `AWS4-HMAC-SHA256`, ...), keeping the scheme visible.
+  Passwords embedded in URIs of any scheme (`postgresql://user:pass@host`,
+  `redis://:pass@host`) are redacted while the user and host stay visible.
+- **secret**: provider tokens (Stripe, OpenAI-style `sk-`, GitHub, GitLab,
+  Slack, AWS access key IDs, Google API keys, npm, PyPI, SendGrid, Hugging Face)
+  and PEM private key blocks.
