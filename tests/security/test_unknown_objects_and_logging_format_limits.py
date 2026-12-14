@@ -53,10 +53,29 @@ def test_clean_preserves_known_scalar_values() -> None:
     assert clean(True) is True
 
 
-def test_clean_unknown_objects_opt_in_preserves_existing_scalar_stringification() -> None:
+def test_clean_unknown_objects_opt_in_preserves_known_scalar_types() -> None:
     cleaner = Cleaner(policy=CleanerPolicy(clean_unknown_objects=True))
 
-    assert cleaner.clean(42) == "42"
+    assert cleaner.clean(42) == 42
+    assert cleaner.clean(1.5) == 1.5
+    assert cleaner.clean(True) is True
+    assert cleaner.clean(None) is None
+    assert cleaner.clean(2j) == 2j
+    assert cleaner.clean({"n": 5, "ok": False, "items": [1, 2.5]}) == {
+        "n": 5,
+        "ok": False,
+        "items": [1, 2.5],
+    }
+
+
+def test_clean_unknown_objects_opt_in_still_stringifies_unknown_objects() -> None:
+    class Ticket:
+        def __str__(self) -> str:
+            return "ticket for john@example.com"
+
+    cleaner = Cleaner(policy=CleanerPolicy(clean_unknown_objects=True))
+
+    assert cleaner.clean({"ticket": Ticket()}) == {"ticket": "ticket for [EMAIL]"}
 
 
 def test_filter_rejects_explicit_width_above_render_budget() -> None:

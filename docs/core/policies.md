@@ -187,3 +187,15 @@ Entry-point specifics:
   argument is its own root (a dict passed as `%s` is matched like the argument
   of `clean()`). Attributes and named `%(key)s` arguments the allowlist omits
   are replaced with `[REMOVED]` so format strings keep working.
+
+---
+
+## Unknown objects
+
+By default `clean()` replaces objects it cannot classify with
+`[UNSUPPORTED:TypeName]` and never calls their `__str__`/`__repr__`, which may
+disclose data or run arbitrary code. With `clean_unknown_objects=True` it calls
+`str()` on such objects and cleans the resulting text instead.
+
+The option only concerns unknown objects: `None`, `bool`, `int`, `float` and
+`complex` always keep their value and type.

@@ -541,14 +541,16 @@ class Cleaner:
         if isinstance(value, Sequence) and value_type not in _EXACT_BYTE_TYPES:
             return clean_sequence(value, self, depth, state, path)
 
-        if self.policy.clean_unknown_objects and value is not None:
+        # Known scalars keep their type whatever ``clean_unknown_objects`` says:
+        # the option only concerns objects LogPrivacy cannot classify.
+        if value is None or value_type in _EXACT_SCALAR_TYPES:
+            return value
+
+        if self.policy.clean_unknown_objects:
             try:
                 return self.clean_text(str(value))
             except Exception:
                 state.mark_limit(LIMIT_REPRESENTATION_ERROR)
                 return UNAVAILABLE_PLACEHOLDER
-
-        if value is None or value_type in _EXACT_SCALAR_TYPES:
-            return value
 
         return _unsupported_type_marker(value)

@@ -19,6 +19,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `clean_unknown_objects=True` no longer turns known scalars into strings:
+  `{"n": 5, "ok": True}` stays `{"n": 5, "ok": True}` instead of
+  `{"n": "5", "ok": "True"}`. Only objects LogPrivacy cannot classify are
+  stringified and cleaned.
 - Frozen applications no longer launch a copy of themselves as the regex
   worker; calls that need it raise
   `InputLimitExceededError(limit="regex_worker_unavailable")`.
