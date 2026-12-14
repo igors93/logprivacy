@@ -134,8 +134,12 @@ All policies support three masking modes via the `masking` parameter or
 | `"partial"` | `j***@example.com` | When preserving shape helps debugging |
 | `"hash"` | `[EMAIL:855f96e9]` | When correlating across log lines without exposing values |
 
-The partial strategy keeps a few characters from the start and end of the
-matched value. The hash strategy produces a stable short SHA-256 prefix so you
+The partial strategy keeps a small, bounded hint of the matched value: at most
+a quarter of it, split between both edges, and nothing for values shorter than
+12 characters. Emails keep the first character of the local part and the
+domain (`j***@example.com`), card numbers keep only the last four digits
+(`****1111`). The fill has a fixed width, so the masked output does not reveal
+the length of the original value. The hash strategy produces a stable short SHA-256 prefix so you
 can find related entries across a log file without seeing the original value.
 
 ---

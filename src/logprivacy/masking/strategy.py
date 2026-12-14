@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING, Protocol
 
-from logprivacy.masking.masks import keep_edges, mask_email, mask_token
+from logprivacy.masking.masks import mask_card, mask_email, mask_middle
 from logprivacy.masking.placeholders import DEFAULT_PLACEHOLDERS
 
 if TYPE_CHECKING:
@@ -63,7 +63,18 @@ class PlaceholderMaskingStrategy:
 
 @dataclass(frozen=True, slots=True)
 class PartialMaskingStrategy:
-    """Mask values while preserving enough shape for debugging."""
+    """Mask values while keeping a small, bounded hint for debugging.
+
+    - email: first character of the local part (when it has at least three
+      characters) and the domain, e.g. ``j***@example.com``;
+    - credit card: the last four digits, e.g. ``****1111``;
+    - url: ``[URL]``;
+    - everything else: at most a quarter of the value split between both
+      edges, nothing for values shorter than 12 characters.
+
+    The fill has a fixed width, so masked output never reveals the length of
+    the original value.
+    """
 
     fallback: str = "[REDACTED]"
 
@@ -77,11 +88,11 @@ class PartialMaskingStrategy:
         """Return a partially masked representation of value."""
         if category == "email":
             return mask_email(value)
-        if category in {"token", "secret", "credential"}:
-            return mask_token(value)
         if category == "url":
             return "[URL]"
-        return keep_edges(value)
+        if category == "credit_card":
+            return mask_card(value)
+        return mask_middle(value)
 
     def mask_category(self, category: str) -> str:
         """Return a safe category placeholder when no concrete value exists."""

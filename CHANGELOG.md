@@ -19,6 +19,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Partial masking no longer over-exposes values: it reveals at most a quarter
+  of a value (nothing below 12 characters) instead of a fixed 4+4 characters
+  (half of a 16-character token), uses a fixed-width fill so the output no
+  longer reveals the value's length (`password=*******`), keeps only the last
+  four digits of card numbers, and hides email local parts shorter than three
+  characters.
 - `clean_unknown_objects=True` no longer turns known scalars into strings:
   `{"n": 5, "ok": True}` stays `{"n": 5, "ok": True}` instead of
   `{"n": "5", "ok": "True"}`. Only objects LogPrivacy cannot classify are
